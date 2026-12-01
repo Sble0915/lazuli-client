@@ -35,6 +35,7 @@ impl LocalTunnel {
                         let Ok((mut tcp_stream, peer_addr)) = accepted else {
                             break;
                         };
+                        let _ = tcp_stream.set_nodelay(true);
                         let handle_clone = Arc::clone(&handle);
                         tokio::spawn(async move {
                             let channel = match handle_clone
@@ -47,11 +48,16 @@ impl LocalTunnel {
                                 .await
                             {
                                 Ok(ch) => ch,
-                                Err(_) => return,
+                                Err(err) => {
+                                    eprintln!("[lazuli-tunnel] direct-tcpip open failed: {}", err);
+                                    return;
+                                }
                             };
 
                             let mut ssh_stream = channel.into_stream();
-                            let _ = copy_bidirectional(&mut tcp_stream, &mut ssh_stream).await;
+                            if let Err(err) = copy_bidirectional(&mut tcp_stream, &mut ssh_stream).await {
+                                eprintln!("[lazuli-tunnel] stream closed: {}", err);
+                            }
                         });
                     }
                 }
