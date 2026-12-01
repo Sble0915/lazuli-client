@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -14,6 +14,7 @@ import {
   Eye,
   EyeOff,
   ExternalLink,
+  CheckCircle2,
 } from "lucide-react";
 import type {
   SftpEntry,
@@ -43,6 +44,11 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [transfer, setTransfer] = useState<SftpTransferProgress | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<SftpEntry | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [mkdirOpen, setMkdirOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const transferTimerRef = useRef<number | null>(null);
 
   const loadDir = useCallback(
     async (targetPath: string) => {
@@ -71,14 +77,24 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     listen<SftpTransferProgress>("sftp-progress", (ev) => {
+      if (transferTimerRef.current !== null) {
+        window.clearTimeout(transferTimerRef.current);
+        transferTimerRef.current = null;
+      }
       setTransfer(ev.payload);
       if (ev.payload.done) {
-        window.setTimeout(() => setTransfer(null), 1800);
+        transferTimerRef.current = window.setTimeout(() => {
+          setTransfer(null);
+          transferTimerRef.current = null;
+        }, 1200);
       }
     }).then((fn) => {
       unlisten = fn;
     });
     return () => {
+      if (transferTimerRef.current !== null) {
+        window.clearTimeout(transferTimerRef.current);
+      }
       unlisten?.();
     };
   }, []);
@@ -120,30 +136,38 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
     }
   };
 
-  const handleMkdir = async () => {
-    const name = window.prompt("새 폴더 이름을 입력하세요:");
-    if (!name || !name.trim()) return;
+  const handleConfirmMkdir = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newFolderName.trim();
+    if (!trimmed) return;
     const remotePath =
-      cwd === "/" ? `/${name.trim()}` : `${cwd.replace(/\/+$/, "")}/${name.trim()}`;
+      cwd === "/" ? `/${trimmed}` : `${cwd.replace(/\/+$/, "")}/${trimmed}`;
     try {
       await invoke("sftp_mkdir", { sessionId, path: remotePath });
+      setMkdirOpen(false);
+      setNewFolderName("");
       loadDir(cwd);
     } catch (err) {
       setError(String(err));
     }
   };
 
-  const handleDelete = async (entry: SftpEntry) => {
-    if (!window.confirm(`'${entry.name}' 항목을 삭제하시겠습니까?`)) return;
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
     try {
       await invoke("sftp_delete", {
         sessionId,
-        path: entry.path,
-        isDir: entry.is_dir,
+        path: deleteTarget.path,
+        isDir: deleteTarget.is_dir,
       });
+      setDeleteTarget(null);
       loadDir(cwd);
     } catch (err) {
       setError(String(err));
+      setDeleteTarget(null);
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -152,12 +176,14 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
     : entries.filter((e) => !e.name.startsWith("."));
 
   const pct =
-    transfer && transfer.total > 0
+    transfer && transfer.done
+      ? 100
+      : transfer && transfer.total > 0
       ? Math.min(100, Math.round((transfer.transferred / transfer.total) * 100))
       : 0;
 
   return (
-    <div className="flex h-full flex-col bg-[#181825] text-xs text-[#cdd6f4]">
+    <div className="relative flex h-full flex-col bg-[#181825] text-xs text-[#cdd6f4]">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-1.5 border-b border-white/10 bg-[#11111b]/80 px-3 py-2">
         <button
@@ -178,7 +204,10 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
           {showHidden ? <Eye className="h-3.5 w-3.5 text-[#cba6f7]" /> : <EyeOff className="h-3.5 w-3.5" />}
         </button>
         <button
-          onClick={handleMkdir}
+          onClick={() => {
+            setNewFolderName("");
+            setMkdirOpen(true);
+          }}
           title="새 폴더"
           className="rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
         >
@@ -203,14 +232,28 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
       {transfer && (
         <div className="border-b border-white/10 bg-[#1e1e2e] px-3 py-2">
           <div className="mb-1 flex items-center justify-between text-[11px]">
-            <span className="truncate text-[#cba6f7]">
-              {transfer.direction === "upload" ? "업로드 중" : "다운로드 중"}: {transfer.filename}
+            <span
+              className={`flex items-center gap-1.5 truncate ${
+                transfer.done ? "text-[#a6e3a1]" : "text-[#cba6f7]"
+              }`}
+            >
+              {transfer.done && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
+              {transfer.direction === "upload"
+                ? transfer.done
+                  ? "업로드 완료"
+                  : "업로드 중"
+                : transfer.done
+                ? "다운로드 완료"
+                : "다운로드 중"}
+              : {transfer.filename}
             </span>
             <span className="font-mono text-[#a6adc8]">{pct}%</span>
           </div>
           <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#11111b]">
             <div
-              className="h-full rounded-full bg-[#cba6f7] transition-all"
+              className={`h-full rounded-full transition-all ${
+                transfer.done ? "bg-[#a6e3a1]" : "bg-[#cba6f7]"
+              }`}
               style={{ width: `${pct}%` }}
             />
           </div>
@@ -282,7 +325,7 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
                         </>
                       )}
                       <button
-                        onClick={() => handleDelete(entry)}
+                        onClick={() => setDeleteTarget(entry)}
                         title="삭제"
                         className="rounded p-1 text-[#f38ba8] hover:bg-white/10"
                       >
@@ -296,6 +339,72 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
           </table>
         )}
       </div>
+
+      {/* Delete Confirmation Modal (replaces non-blocking WebView2 window.confirm) */}
+      {deleteTarget && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#1e1e2e] p-5 shadow-2xl">
+            <h3 className="mb-2 text-sm font-semibold text-[#cdd6f4]">항목 삭제 확인</h3>
+            <p className="mb-4 text-xs leading-relaxed text-[#a6adc8]">
+              <span className="font-mono text-[#f38ba8]">{deleteTarget.name}</span>{" "}
+              {deleteTarget.is_dir ? "폴더" : "파일"}를 원격 서버에서 삭제하시겠습니까?
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-xl border border-white/10 px-3.5 py-1.5 text-xs text-[#a6adc8] hover:bg-white/5"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="rounded-xl bg-[#f38ba8] px-3.5 py-1.5 text-xs font-semibold text-[#11111b] hover:bg-[#eba0ac] disabled:opacity-50"
+              >
+                {deleting ? "삭제 중..." : "삭제"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* New Folder Modal (replaces WebView2 window.prompt) */}
+      {mkdirOpen && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={handleConfirmMkdir}
+            className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#1e1e2e] p-5 shadow-2xl"
+          >
+            <h3 className="mb-3 text-sm font-semibold text-[#cdd6f4]">새 폴더 만들기</h3>
+            <input
+              autoFocus
+              type="text"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              placeholder="폴더 이름"
+              className="mb-4 w-full rounded-xl border border-white/10 bg-[#11111b] px-3 py-2 text-xs text-[#cdd6f4] outline-none focus:border-[#cba6f7]"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setMkdirOpen(false)}
+                className="rounded-xl border border-white/10 px-3.5 py-1.5 text-xs text-[#a6adc8] hover:bg-white/5"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-[#cba6f7] px-3.5 py-1.5 text-xs font-semibold text-[#11111b] hover:bg-[#b4befe]"
+              >
+                생성
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };
