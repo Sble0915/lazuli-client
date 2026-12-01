@@ -1,0 +1,24 @@
+[package]
+name = "lazuli-client"
+version = "0.1.0"
+description = "All-in-one SSH + SFTP + RDP Client for Lazuli"
+authors = ["Lazuli"]
+edition = "2021"
+
+[lib]
+name = "lazuli_client_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+lazuli-core = { path = "../crates/lazuli-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }

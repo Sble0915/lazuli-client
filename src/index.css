@@ -1,0 +1,36 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: "Inter", "Noto Sans KR", system-ui, -apple-system, sans-serif;
+  background-color: #11111b;
+  color: #cdd6f4;
+}
+
+.xterm {
+  padding: 8px 10px;
+  height: 100%;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(108, 112, 134, 0.4);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(203, 166, 247, 0.55);
+}

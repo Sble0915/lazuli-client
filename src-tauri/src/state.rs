@@ -1,0 +1,58 @@
+use lazuli_core::{LocalTunnel, SshSession};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostProfile {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub ssh_port: u16,
+    pub rdp_port: u16,
+    pub username: String,
+    pub auth_mode: String, // "password" | "private_key"
+    pub key_path: Option<String>,
+}
+
+pub struct ActiveSession {
+    pub host_id: String,
+    pub username: String,
+    pub ssh: Arc<SshSession>,
+    pub tunnel: LocalTunnel,
+}
+
+pub struct AppState {
+    pub sessions: Mutex<HashMap<String, ActiveSession>>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+pub fn hosts_store_path(app_config_dir: PathBuf) -> PathBuf {
+    app_config_dir.join("hosts.json")
+}
+
+pub fn load_hosts(path: &PathBuf) -> Vec<HostProfile> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(list) = serde_json::from_str::<Vec<HostProfile>>(&raw) {
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+pub fn save_hosts(path: &PathBuf, hosts: &[HostProfile]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(hosts).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}

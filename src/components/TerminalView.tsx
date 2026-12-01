@@ -1,0 +1,162 @@
+import React, { useEffect, useRef } from "react";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { parseOsc777 } from "../utils/osc";
+import type { OscLazuliEvent } from "../types/protocol";
+
+interface TerminalViewProps {
+  sessionId: string;
+  visible: boolean;
+  onOscEvent: (event: OscLazuliEvent) => void;
+  onSessionClosed: (reason: string) => void;
+}
+
+export const TerminalView: React.FC<TerminalViewProps> = ({
+  sessionId,
+  visible,
+  onOscEvent,
+  onSessionClosed,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const onOscRef = useRef(onOscEvent);
+  const onClosedRef = useRef(onSessionClosed);
+
+  onOscRef.current = onOscEvent;
+  onClosedRef.current = onSessionClosed;
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const term = new Terminal({
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily: '"JetBrains Mono", "Cascadia Code", "D2Coding", monospace',
+      theme: {
+        background: "#181825",
+        foreground: "#cdd6f4",
+        cursor: "#f5e0dc",
+        selectionBackground: "rgba(203, 166, 247, 0.28)",
+        black: "#45475a",
+        red: "#f38ba8",
+        green: "#a6e3a1",
+        yellow: "#f9e2af",
+        blue: "#89b4fa",
+        magenta: "#f5c2e7",
+        cyan: "#94e2d5",
+        white: "#bac2de",
+        brightBlack: "#585b70",
+        brightRed: "#f38ba8",
+        brightGreen: "#a6e3a1",
+        brightYellow: "#f9e2af",
+        brightBlue: "#89b4fa",
+        brightMagenta: "#cba6f7",
+        brightCyan: "#89dceb",
+        brightWhite: "#a6adc8",
+      },
+      scrollback: 5000,
+    });
+
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(el);
+    fit.fit();
+
+    termRef.current = term;
+    fitRef.current = fit;
+
+    // Intercept Lazuli OSC 777 signals emitted by `lazuli-app`
+    const oscDisposable = term.parser.registerOscHandler(777, (data) => {
+      const parsed = parseOsc777(data);
+      if (parsed) {
+        onOscRef.current(parsed);
+        return true;
+      }
+      return false;
+    });
+
+    const dataDisposable = term.onData((data) => {
+      invoke("ssh_write", { sessionId, data }).catch(() => {});
+    });
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (!fitRef.current || !termRef.current) return;
+      if (el.clientWidth === 0 || el.clientHeight === 0) return;
+      try {
+        fitRef.current.fit();
+        invoke("ssh_resize", {
+          sessionId,
+          cols: termRef.current.cols,
+          rows: termRef.current.rows,
+        }).catch(() => {});
+      } catch {
+        // Ignore transient resize errors during tab transitions
+      }
+    });
+    resizeObserver.observe(el);
+
+    let unlistenData: (() => void) | null = null;
+    let unlistenClosed: (() => void) | null = null;
+
+    listen<{ session_id: string; data_b64: string }>("ssh-data", (ev) => {
+      if (ev.payload.session_id !== sessionId) return;
+      const bin = atob(ev.payload.data_b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      term.write(bytes);
+    }).then((fn) => {
+      unlistenData = fn;
+    });
+
+    listen<{ session_id: string; reason: string }>("ssh-closed", (ev) => {
+      if (ev.payload.session_id !== sessionId) return;
+      term.writeln(`\r\n\x1b[33m[Lazuli] ${ev.payload.reason}\x1b[0m`);
+      onClosedRef.current(ev.payload.reason);
+    }).then((fn) => {
+      unlistenClosed = fn;
+    });
+
+    return () => {
+      oscDisposable.dispose();
+      dataDisposable.dispose();
+      resizeObserver.disconnect();
+      unlistenData?.();
+      unlistenClosed?.();
+      term.dispose();
+    };
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (visible && fitRef.current && termRef.current) {
+      const timer = window.setTimeout(() => {
+        try {
+          fitRef.current?.fit();
+          termRef.current?.focus();
+          if (termRef.current) {
+            invoke("ssh_resize", {
+              sessionId,
+              cols: termRef.current.cols,
+              rows: termRef.current.rows,
+            }).catch(() => {});
+          }
+        } catch {
+          // ignore
+        }
+      }, 40);
+      return () => window.clearTimeout(timer);
+    }
+  }, [visible, sessionId]);
+
+  return (
+    <div
+      ref={containerRef}
+      className="h-full w-full overflow-hidden bg-[#181825]"
+    />
+  );
+};
