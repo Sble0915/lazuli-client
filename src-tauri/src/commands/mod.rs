@@ -3,6 +3,7 @@ use lazuli_core::sftp_client::{
     sftp_delete as core_sftp_delete, sftp_download as core_sftp_download,
     sftp_list_dir as core_sftp_list_dir, sftp_mkdir as core_sftp_mkdir,
     sftp_rename as core_sftp_rename, sftp_upload as core_sftp_upload,
+    sftp_upload_bytes as core_sftp_upload_bytes,
 };
 use lazuli_core::{
     EmbeddedRdpSession, LocalTunnel, RdpConnectConfig, RdpFileOptions, RdpFrameEvent,
@@ -367,6 +368,40 @@ pub async fn sftp_upload(
         &handle,
         Path::new(&local_path),
         &remote_path,
+        transfer_id,
+        |progress| {
+            let _ = app.emit("sftp-progress", progress);
+        },
+    )
+    .await
+    .map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+pub async fn sftp_upload_bytes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    filename: String,
+    remote_path: String,
+    data_b64: String,
+) -> Result<(), String> {
+    let handle = {
+        let sessions = state.sessions.lock().await;
+        let sess = sessions
+            .get(&session_id)
+            .ok_or_else(|| "Session not found".to_string())?;
+        Arc::clone(&sess.ssh.handle)
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.as_bytes())
+        .map_err(|e| format!("Invalid upload payload: {}", e))?;
+    let transfer_id = Uuid::new_v4().to_string();
+    core_sftp_upload_bytes(
+        &handle,
+        filename,
+        &remote_path,
+        &bytes,
         transfer_id,
         |progress| {
             let _ = app.emit("sftp-progress", progress);

@@ -205,6 +205,55 @@ where
     Ok(())
 }
 
+pub async fn sftp_upload_bytes<F>(
+    handle: &Arc<Handle<ClientHandler>>,
+    filename: String,
+    remote_path: &str,
+    data: &[u8],
+    transfer_id: String,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(SftpTransferProgress) + Send,
+{
+    let total = data.len() as u64;
+    let sftp = open_sftp(handle).await?;
+    let mut remote_file = sftp
+        .open_with_flags(
+            remote_path,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+        )
+        .await
+        .with_context(|| format!("Failed to create remote file: {}", remote_path))?;
+
+    let mut transferred: u64 = 0;
+    for chunk in data.chunks(64 * 1024) {
+        remote_file.write_all(chunk).await?;
+        transferred += chunk.len() as u64;
+        on_progress(SftpTransferProgress {
+            transfer_id: transfer_id.clone(),
+            direction: "upload".to_string(),
+            filename: filename.clone(),
+            transferred,
+            total,
+            done: false,
+        });
+    }
+
+    remote_file.flush().await?;
+    let _ = sftp.close().await;
+
+    on_progress(SftpTransferProgress {
+        transfer_id,
+        direction: "upload".to_string(),
+        filename,
+        transferred,
+        total,
+        done: true,
+    });
+    Ok(())
+}
+
 pub async fn sftp_download<F>(
     handle: &Arc<Handle<ClientHandler>>,
     remote_path: &str,

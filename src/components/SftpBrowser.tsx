@@ -49,6 +49,7 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
   const [mkdirOpen, setMkdirOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const transferTimerRef = useRef<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadDir = useCallback(
     async (targetPath: string) => {
@@ -105,9 +106,51 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
     loadDir(parent);
   };
 
+  const arrayBufferToBase64 = (buf: ArrayBuffer): string => {
+    const bytes = new Uint8Array(buf);
+    const chunkSize = 0x8000;
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  };
+
+  const handleWebFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setError(null);
+    const filename = file.name || "upload.bin";
+    const remotePath = cwd === "/" ? `/${filename}` : `${cwd.replace(/\/+$/, "")}/${filename}`;
+    try {
+      const buf = await file.arrayBuffer();
+      const dataB64 = arrayBufferToBase64(buf);
+      await invoke("sftp_upload_bytes", {
+        sessionId,
+        filename,
+        remotePath,
+        dataB64,
+      });
+      loadDir(cwd);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
   const handleUpload = async () => {
+    // On Android/iOS, native file dialog returns SAF content:// URIs which cannot be opened as POSIX paths
+    if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+      fileInputRef.current?.click();
+      return;
+    }
+
     const selected = await open({ multiple: false });
     if (!selected || Array.isArray(selected)) return;
+    if (selected.startsWith("content://")) {
+      fileInputRef.current?.click();
+      return;
+    }
     const filename = selected.split(/[\\/]/).pop() || "upload.bin";
     const remotePath = cwd === "/" ? `/${filename}` : `${cwd.replace(/\/+$/, "")}/${filename}`;
     try {
@@ -184,6 +227,12 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
 
   return (
     <div className="relative flex h-full flex-col bg-[#181825] text-xs text-[#cdd6f4]">
+      <input
+        ref={fileInputRef}
+        type="file"
+        onChange={handleWebFileUpload}
+        className="hidden"
+      />
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-1.5 border-b border-white/10 bg-[#11111b]/80 px-3 py-2">
         <button

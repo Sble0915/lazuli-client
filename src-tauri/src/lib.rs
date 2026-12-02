@@ -23,6 +23,7 @@ pub fn run() {
             commands::sftp_delete,
             commands::sftp_rename,
             commands::sftp_upload,
+            commands::sftp_upload_bytes,
             commands::sftp_download,
             commands::rdp_launch,
             commands::rdp_embedded_connect,
