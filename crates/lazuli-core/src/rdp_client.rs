@@ -102,6 +102,7 @@ pub enum RdpInputCommand {
         width: u16,
         height: u16,
     },
+    RefreshFull,
     Close,
 }
 
@@ -500,7 +501,9 @@ fn translate_input_command(cmd: RdpInputCommand, max_w: u16, max_h: u16) -> Vec<
             }
             events
         }
-        RdpInputCommand::Resize { .. } | RdpInputCommand::Close => Vec::new(),
+        RdpInputCommand::Resize { .. }
+        | RdpInputCommand::RefreshFull
+        | RdpInputCommand::Close => Vec::new(),
     }
 }
 
@@ -543,6 +546,20 @@ where
                 match cmd {
                     RdpInputCommand::Close => {
                         active_stage.graceful_shutdown()?
+                    }
+                    RdpInputCommand::RefreshFull => {
+                        if image.width() > 0 && image.height() > 0 {
+                            let full = InclusiveRectangle {
+                                left: 0,
+                                top: 0,
+                                right: image.width().saturating_sub(1),
+                                bottom: image.height().saturating_sub(1),
+                            };
+                            if let Some(ev) = extract_dirty_rect_b64(&image, full) {
+                                on_event(ev);
+                            }
+                        }
+                        Vec::new()
                     }
                     RdpInputCommand::Resize { width, height } => {
                         let (adj_w, adj_h) = clamp_and_align_size(width, height);

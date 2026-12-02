@@ -78,4 +78,5 @@ export type RdpInputCommand =
   | { type: "key_scancode"; scancode: number; extended: boolean; pressed: boolean }
   | { type: "unicode_text"; text: string }
   | { type: "resize"; width: number; height: number }
+  | { type: "refresh_full" }
   | { type: "close" };

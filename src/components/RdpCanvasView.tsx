@@ -48,6 +48,11 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
     width: 1280,
     height: 720,
   });
+  const desktopSizeRef = useRef<{ width: number; height: number }>({
+    width: 1280,
+    height: 720,
+  });
+  desktopSizeRef.current = desktopSize;
 
   // Mobile & modifier controls
   const [zoom, setZoom] = useState<number>(1);
@@ -98,17 +103,33 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
       setStatusMessage("IronRDP 내장 세션 연결 중...");
 
       const target = measureTargetResolution();
+      const canvasInit = canvasRef.current;
+      if (canvasInit && (canvasInit.width !== target.width || canvasInit.height !== target.height)) {
+        canvasInit.width = target.width;
+        canvasInit.height = target.height;
+      }
+
       const channel = new Channel<RdpFrameEvent>((ev) => {
         if (ev.type === "desktop_size") {
+          desktopSizeRef.current = { width: ev.width, height: ev.height };
           setDesktopSize({ width: ev.width, height: ev.height });
           const canvas = canvasRef.current;
-          if (canvas) {
+          if (canvas && (canvas.width !== ev.width || canvas.height !== ev.height)) {
             canvas.width = ev.width;
             canvas.height = ev.height;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              ctx.fillStyle = "#11111b";
+              ctx.fillRect(0, 0, ev.width, ev.height);
+            }
           }
         } else if (ev.type === "dirty_rect") {
           const canvas = canvasRef.current;
           if (!canvas) return;
+          if (canvas.width < ev.x + ev.width || canvas.height < ev.y + ev.height) {
+            canvas.width = Math.max(canvas.width, desktopSizeRef.current.width);
+            canvas.height = Math.max(canvas.height, desktopSizeRef.current.height);
+          }
           const ctx = canvas.getContext("2d");
           if (!ctx) return;
 
@@ -137,9 +158,19 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
           password: explicitPassword ?? null,
           onEvent: channel,
         });
+        rdpIdRef.current = newRdpId;
         setRdpId(newRdpId);
         setStatus("connected");
         setStatusMessage("");
+        // Request a full framebuffer paint once the canvas is visible to guarantee background + UI integrity
+        window.setTimeout(() => {
+          if (rdpIdRef.current === newRdpId) {
+            invoke("rdp_embedded_input", {
+              rdpId: newRdpId,
+              cmd: { type: "refresh_full" },
+            }).catch(() => {});
+          }
+        }, 250);
       } catch (err) {
         setRdpId(null);
         setStatus("closed");
@@ -162,7 +193,14 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
     startConnection(passwordInput || undefined);
   }, [connectTrigger, hasCachedPassword, passwordInput, startConnection]);
 
-  // Dynamic DisplayControl resize when viewport changes size
+  // Repaint complete framebuffer whenever returning to the RDP tab
+  useEffect(() => {
+    if (visible && status === "connected" && rdpIdRef.current) {
+      sendInput({ type: "refresh_full" });
+    }
+  }, [visible, status, sendInput]);
+
+  // Dynamic DisplayControl resize when viewport changes size meaningfully
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || status !== "connected") return;
@@ -173,8 +211,12 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       debounceTimer = window.setTimeout(() => {
         const next = measureTargetResolution();
+        const cur = desktopSizeRef.current;
+        if (Math.abs(next.width - cur.width) < 16 && Math.abs(next.height - cur.height) < 16) {
+          return;
+        }
         sendInput({ type: "resize", width: next.width, height: next.height });
-      }, 350);
+      }, 450);
     });
 
     observer.observe(el);
@@ -591,8 +633,6 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
       >
         <canvas
           ref={canvasRef}
-          width={desktopSize.width}
-          height={desktopSize.height}
           onMouseMove={handleMouseMove}
           onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}

@@ -45,7 +45,9 @@ enum PtyCommand {
     Close,
 }
 
-pub struct ClientHandler;
+pub struct ClientHandler {
+    disconnect_reason: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 #[async_trait]
 impl client::Handler for ClientHandler {
@@ -56,6 +58,27 @@ impl client::Handler for ClientHandler {
         _server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
         Ok(true)
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let msg = match &reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => {
+                format!("server disconnect ({:?}: {})", info.reason_code, info.message)
+            }
+            client::DisconnectReason::Error(err) => {
+                format!("transport error: {}", err)
+            }
+        };
+        if let Ok(mut guard) = self.disconnect_reason.lock() {
+            *guard = Some(msg);
+        }
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(e) => Err(e),
+        }
     }
 }
 
@@ -70,14 +93,25 @@ impl SshSession {
         event_tx: mpsc::UnboundedSender<SshEvent>,
     ) -> Result<Self> {
         let russh_cfg = Arc::new(client::Config {
-            keepalive_interval: Some(Duration::from_secs(20)),
-            keepalive_max: 3,
+            inactivity_timeout: None,
+            keepalive_interval: Some(Duration::from_secs(15)),
+            keepalive_max: 6,
             ..Default::default()
         });
 
-        let mut handle = client::connect(russh_cfg, (cfg.host.as_str(), cfg.port), ClientHandler)
+        let disconnect_reason = Arc::new(std::sync::Mutex::new(None::<String>));
+        let handler = ClientHandler {
+            disconnect_reason: Arc::clone(&disconnect_reason),
+        };
+
+        let tcp = tokio::net::TcpStream::connect((cfg.host.as_str(), cfg.port))
             .await
             .with_context(|| format!("Failed to connect to {}:{}", cfg.host, cfg.port))?;
+        let _ = tcp.set_nodelay(true);
+
+        let mut handle = client::connect_stream(russh_cfg, tcp, handler)
+            .await
+            .with_context(|| format!("SSH handshake failed with {}:{}", cfg.host, cfg.port))?;
 
         let authenticated = match &cfg.auth {
             SshAuth::Password { password } => handle
@@ -118,7 +152,15 @@ impl SshSession {
             .context("Failed to open SSH session channel")?;
 
         channel
-            .request_pty(false, "xterm-256color", cfg.cols, cfg.rows, 0, 0, &[])
+            .request_pty(
+                false,
+                "xterm-256color",
+                cfg.cols.clamp(20, 500),
+                cfg.rows.clamp(5, 200),
+                0,
+                0,
+                &[],
+            )
             .await
             .context("Failed to request PTY")?;
         channel
@@ -129,17 +171,24 @@ impl SshSession {
         let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<PtyCommand>();
 
         tokio::spawn(async move {
+            let mut exit_status: Option<u32> = None;
             loop {
                 tokio::select! {
                     cmd = pty_rx.recv() => {
                         match cmd {
                             Some(PtyCommand::Write(bytes)) => {
-                                if channel.data(bytes.as_slice()).await.is_err() {
+                                if let Err(e) = channel.data(bytes.as_slice()).await {
+                                    let _ = event_tx.send(SshEvent::Closed(format!(
+                                        "SSH write error: {}",
+                                        e
+                                    )));
                                     break;
                                 }
                             }
                             Some(PtyCommand::Resize { cols, rows }) => {
-                                let _ = channel.window_change(cols, rows, 0, 0).await;
+                                let safe_cols = cols.clamp(20, 500);
+                                let safe_rows = rows.clamp(5, 200);
+                                let _ = channel.window_change(safe_cols, safe_rows, 0, 0).await;
                             }
                             Some(PtyCommand::Close) | None => {
                                 let _ = channel.eof().await;
@@ -156,8 +205,23 @@ impl SshSession {
                             Some(ChannelMsg::ExtendedData { data, .. }) => {
                                 let _ = event_tx.send(SshEvent::Data(data.to_vec()));
                             }
-                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                                let _ = event_tx.send(SshEvent::Closed("SSH session closed".to_string()));
+                            Some(ChannelMsg::ExitStatus { exit_status: code }) => {
+                                exit_status = Some(code);
+                            }
+                            Some(ChannelMsg::Eof) => {
+                                // Continue draining remaining messages until Close/None
+                            }
+                            Some(ChannelMsg::Close) | None => {
+                                let detail = disconnect_reason
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone());
+                                let reason = match (detail, exit_status) {
+                                    (Some(d), _) => format!("SSH session closed ({})", d),
+                                    (None, Some(code)) => format!("SSH shell exited (code {})", code),
+                                    (None, None) => "SSH session closed".to_string(),
+                                };
+                                let _ = event_tx.send(SshEvent::Closed(reason));
                                 break;
                             }
                             _ => {}

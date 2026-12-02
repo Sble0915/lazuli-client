@@ -107,19 +107,26 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       invoke("ssh_write", { sessionId, data: out }).catch(() => {});
     });
 
+    let resizeTimer: number | null = null;
     const resizeObserver = new ResizeObserver(() => {
       if (!fitRef.current || !termRef.current) return;
-      if (el.clientWidth === 0 || el.clientHeight === 0) return;
-      try {
-        fitRef.current.fit();
-        invoke("ssh_resize", {
-          sessionId,
-          cols: termRef.current.cols,
-          rows: termRef.current.rows,
-        }).catch(() => {});
-      } catch {
-        // Ignore transient resize errors
-      }
+      if (el.clientWidth < 80 || el.clientHeight < 60) return;
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        if (!fitRef.current || !termRef.current) return;
+        try {
+          fitRef.current.fit();
+          const cols = Math.max(20, termRef.current.cols);
+          const rows = Math.max(5, termRef.current.rows);
+          invoke("ssh_resize", {
+            sessionId,
+            cols,
+            rows,
+          }).catch(() => {});
+        } catch {
+          // Ignore transient resize errors
+        }
+      }, 80);
     });
     resizeObserver.observe(el);
 
@@ -147,6 +154,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     });
 
     return () => {
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       oscDisposable.dispose();
       dataDisposable.dispose();
       resizeObserver.disconnect();
