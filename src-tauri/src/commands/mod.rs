@@ -444,7 +444,7 @@ pub async fn rdp_embedded_connect(
     password: Option<String>,
     on_event: Channel<RdpFrameEvent>,
 ) -> Result<String, String> {
-    let (local_port, username, resolved_password) = {
+    let (ssh_handle, remote_rdp_port, username, resolved_password) = {
         let mut sessions = state.sessions.lock().await;
         let sess = sessions
             .get_mut(&session_id)
@@ -458,7 +458,12 @@ pub async fn rdp_embedded_connect(
             .filter(|s| !s.is_empty())
             .or_else(|| sess.cached_password.clone())
             .unwrap_or_default();
-        (sess.tunnel.local_port, sess.username.clone(), pw)
+        (
+            Arc::clone(&sess.ssh.handle),
+            sess.tunnel.remote_port,
+            sess.username.clone(),
+            pw,
+        )
     };
 
     // Close any prior embedded RDP session for this parent SSH session to avoid conflict
@@ -479,14 +484,14 @@ pub async fn rdp_embedded_connect(
     let rdp_id = Uuid::new_v4().to_string();
     let cfg = RdpConnectConfig {
         host: "127.0.0.1".to_string(),
-        port: local_port,
+        port: remote_rdp_port,
         username,
         password: resolved_password,
         width,
         height,
     };
 
-    let rdp = EmbeddedRdpSession::connect(cfg, move |ev| {
+    let rdp = EmbeddedRdpSession::connect(ssh_handle, cfg, move |ev| {
         let _ = on_event.send(ev);
     })
     .await

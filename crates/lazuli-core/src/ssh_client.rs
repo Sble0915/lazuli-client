@@ -113,7 +113,11 @@ impl AsyncWrite for TrackedTcpStream {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let res = Pin::new(&mut self.inner).poll_shutdown(cx);
+        if let Poll::Ready(Err(e)) = &res {
+            self.record_error(format!("TCP shutdown error: {}", e));
+        }
+        res
     }
 }
 
@@ -166,8 +170,8 @@ impl SshSession {
     ) -> Result<Self> {
         let russh_cfg = Arc::new(client::Config {
             inactivity_timeout: None,
-            keepalive_interval: Some(Duration::from_secs(15)),
-            keepalive_max: 6,
+            keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_max: 10,
             ..Default::default()
         });
 

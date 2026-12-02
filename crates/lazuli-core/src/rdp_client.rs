@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use base64::Engine;
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::sspi::generator::NetworkRequest;
@@ -23,15 +23,16 @@ use ironrdp_session::{
     fast_path, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason, SessionResult,
 };
 use ironrdp_tokio::{
-    connect_begin, connect_finalize, mark_as_upgraded, single_sequence_step_read,
-    split_tokio_framed, NetworkClient, TokioFramed,
+    connect_begin, connect_finalize, mark_as_upgraded, single_sequence_step_read, LocalTokioFramed,
+    NetworkClient,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+
+use crate::ssh_client::ClientHandler;
 
 static RUSTLS_INIT: Once = Once::new();
 
@@ -118,7 +119,7 @@ impl NetworkClient for NoopNetworkClient {
 
 trait AsyncReadWrite: AsyncRead + AsyncWrite {}
 impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite {}
-type UpgradedFramed = TokioFramed<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>;
+type UpgradedFramed = LocalTokioFramed<Box<dyn AsyncReadWrite + Unpin + Send>>;
 
 enum LoopControl {
     ReconnectWithSize { width: u16, height: u16 },
@@ -130,7 +131,11 @@ pub struct EmbeddedRdpSession {
 }
 
 impl EmbeddedRdpSession {
-    pub async fn connect<F>(mut cfg: RdpConnectConfig, mut on_event: F) -> Result<Self>
+    pub async fn connect<F>(
+        ssh_handle: Arc<russh::client::Handle<ClientHandler>>,
+        mut cfg: RdpConnectConfig,
+        mut on_event: F,
+    ) -> Result<Self>
     where
         F: FnMut(RdpFrameEvent) + Send + 'static,
     {
@@ -158,7 +163,7 @@ impl EmbeddedRdpSession {
                 };
 
                 rt.block_on(async move {
-                    let first_pair = match establish_rdp_tls(&cfg).await {
+                    let first_pair = match establish_rdp_tls(&ssh_handle, &cfg).await {
                         Ok(pair) => {
                             let _ = init_tx.send(Ok(()));
                             pair
@@ -174,7 +179,7 @@ impl EmbeddedRdpSession {
                     loop {
                         let (conn_res, framed) = match current_conn.take() {
                             Some(pair) => pair,
-                            None => match establish_rdp_tls(&cfg).await {
+                            None => match establish_rdp_tls(&ssh_handle, &cfg).await {
                                 Ok(pair) => pair,
                                 Err(e) => {
                                     on_event(RdpFrameEvent::Closed {
@@ -299,22 +304,23 @@ fn build_connector_config(cfg: &RdpConnectConfig) -> Result<ConnectorConfig> {
     })
 }
 
-async fn establish_rdp_tls(cfg: &RdpConnectConfig) -> Result<(ConnectionResult, UpgradedFramed)> {
-    let dest = format!("{}:{}", cfg.host, cfg.port);
-    let tcp = TcpStream::connect(&dest)
+async fn establish_rdp_tls(
+    ssh_handle: &Arc<russh::client::Handle<ClientHandler>>,
+    cfg: &RdpConnectConfig,
+) -> Result<(ConnectionResult, UpgradedFramed)> {
+    let channel = ssh_handle
+        .channel_open_direct_tcpip(&cfg.host, u32::from(cfg.port), "127.0.0.1", 0)
         .await
-        .with_context(|| format!("Failed to connect to RDP tunnel at {}", dest))?;
-    let _ = tcp.set_nodelay(true);
-    let client_addr: SocketAddr = tcp
-        .local_addr()
-        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
+        .map_err(|e| anyhow!("SSH RDP 터널({}:{}) 열기 실패: {}", cfg.host, cfg.port, e))?;
+    let ssh_stream = channel.into_stream();
+    let client_addr: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 0));
 
     let connector_cfg = build_connector_config(cfg)?;
     let drdynvc = DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
 
     let mut connector = ClientConnector::new(connector_cfg, client_addr).with_static_channel(drdynvc);
-    let mut framed = TokioFramed::new(tcp);
+    let mut framed = LocalTokioFramed::new(ssh_stream);
 
     let should_upgrade = connect_begin(&mut framed, &mut connector)
         .await
@@ -326,8 +332,8 @@ async fn establish_rdp_tls(cfg: &RdpConnectConfig) -> Result<(ConnectionResult, 
         .map_err(|e| anyhow!("RDP TLS handshake failed: {}", e))?;
 
     let upgraded = mark_as_upgraded(should_upgrade, &mut connector);
-    let erased: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(tls_stream);
-    let mut upgraded_framed = TokioFramed::new_with_leftover(erased, leftover);
+    let erased: Box<dyn AsyncReadWrite + Unpin + Send> = Box::new(tls_stream);
+    let mut upgraded_framed = LocalTokioFramed::new_with_leftover(erased, leftover);
 
     let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
         .ok_or_else(|| anyhow!("Unable to extract xrdp TLS server public key"))?
@@ -516,7 +522,10 @@ async fn drive_active_session<F>(
 where
     F: FnMut(RdpFrameEvent) + Send,
 {
-    let (mut reader, mut writer) = split_tokio_framed(framed);
+    let (stream, leftover) = framed.into_inner();
+    let (read_half, write_half) = tokio::io::split(stream);
+    let mut reader = LocalTokioFramed::new_with_leftover(read_half, leftover);
+    let mut writer = LocalTokioFramed::new(write_half);
     let mut desktop_size = connection_result.desktop_size;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let activation_factory = connection_result.activation_factory;
