@@ -1,14 +1,43 @@
 use anyhow::{anyhow, Context, Result};
-use async_trait::async_trait;
 use russh::client::{self, Handle};
+use russh::keys::{decode_secret_key, load_secret_key, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
-use russh_keys::ssh_key::PublicKey;
-use russh_keys::key::PrivateKeyWithHashAlg;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
+
+static PANIC_HOOK_INIT: Once = Once::new();
+static LAST_PANIC: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn ensure_panic_hook() {
+    PANIC_HOOK_INIT.call_once(|| {
+        let store = LAST_PANIC.get_or_init(|| Mutex::new(None));
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let msg = format!("panic at {}: {}", loc, info);
+            if let Ok(mut guard) = store.lock() {
+                *guard = Some(msg);
+            }
+            prev(info);
+        }));
+    });
+}
+
+fn take_last_panic() -> Option<String> {
+    LAST_PANIC
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|mut g| g.take())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -45,13 +74,9 @@ enum PtyCommand {
     Close,
 }
 
-use std::pin::Pin;
-use std::task::{Context as TaskContext, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-
 struct TrackedTcpStream {
     inner: tokio::net::TcpStream,
-    io_error: Arc<std::sync::Mutex<Option<String>>>,
+    io_error: Arc<Mutex<Option<String>>>,
 }
 
 impl TrackedTcpStream {
@@ -122,16 +147,15 @@ impl AsyncWrite for TrackedTcpStream {
 }
 
 pub struct ClientHandler {
-    disconnect_reason: Arc<std::sync::Mutex<Option<String>>>,
+    disconnect_reason: Arc<Mutex<Option<String>>>,
 }
 
-#[async_trait]
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &PublicKey,
+        _server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         Ok(true)
     }
@@ -168,6 +192,8 @@ impl SshSession {
         cfg: &SshConfig,
         event_tx: mpsc::UnboundedSender<SshEvent>,
     ) -> Result<Self> {
+        ensure_panic_hook();
+
         let russh_cfg = Arc::new(client::Config {
             inactivity_timeout: None,
             keepalive_interval: Some(Duration::from_secs(30)),
@@ -175,8 +201,8 @@ impl SshSession {
             ..Default::default()
         });
 
-        let disconnect_reason = Arc::new(std::sync::Mutex::new(None::<String>));
-        let io_error = Arc::new(std::sync::Mutex::new(None::<String>));
+        let disconnect_reason = Arc::new(Mutex::new(None::<String>));
+        let io_error = Arc::new(Mutex::new(None::<String>));
         let handler = ClientHandler {
             disconnect_reason: Arc::clone(&disconnect_reason),
         };
@@ -195,7 +221,7 @@ impl SshSession {
             .await
             .with_context(|| format!("SSH handshake failed with {}:{}", cfg.host, cfg.port))?;
 
-        let authenticated = match &cfg.auth {
+        let auth_res = match &cfg.auth {
             SshAuth::Password { password } => handle
                 .authenticate_password(&cfg.username, password)
                 .await
@@ -206,17 +232,22 @@ impl SshSession {
                 passphrase,
             } => {
                 let key_pair = if let Some(pem) = key_data.as_deref().filter(|s| !s.trim().is_empty()) {
-                    russh_keys::decode_secret_key(pem.trim(), passphrase.as_deref())
+                    decode_secret_key(pem.trim(), passphrase.as_deref())
                         .context("Failed to decode pasted SSH private key")?
                 } else if let Some(path) = key_path.as_deref().filter(|s| !s.trim().is_empty()) {
                     let expanded = expand_tilde(path);
-                    russh_keys::load_secret_key(&expanded, passphrase.as_deref())
+                    load_secret_key(&expanded, passphrase.as_deref())
                         .with_context(|| format!("Failed to load SSH private key: {}", expanded.display()))?
                 } else {
                     return Err(anyhow!("No SSH private key path or PEM content provided"));
                 };
-                let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key_pair), None)
-                    .map_err(|e| anyhow!("Invalid SSH key hash algorithm: {:?}", e))?;
+                let hash_alg = handle
+                    .best_supported_rsa_hash()
+                    .await
+                    .ok()
+                    .flatten()
+                    .flatten();
+                let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash_alg);
                 handle
                     .authenticate_publickey(&cfg.username, key_with_alg)
                     .await
@@ -224,7 +255,7 @@ impl SshSession {
             }
         };
 
-        if !authenticated {
+        if !auth_res.success() {
             return Err(anyhow!("SSH authentication rejected by server"));
         }
 
@@ -303,7 +334,8 @@ impl SshSession {
                                     .lock()
                                     .ok()
                                     .and_then(|g| g.clone())
-                                    .or_else(|| io_error.lock().ok().and_then(|g| g.clone()));
+                                    .or_else(|| io_error.lock().ok().and_then(|g| g.clone()))
+                                    .or_else(take_last_panic);
                                 let reason = match (detail, exit_status, exit_signal) {
                                     (Some(d), _, _) => format!("SSH channel closed ({})", d),
                                     (None, Some(code), _) => format!("SSH shell exited (code {})", code),
@@ -319,7 +351,8 @@ impl SshSession {
                                     .lock()
                                     .ok()
                                     .and_then(|g| g.clone())
-                                    .or_else(|| io_error.lock().ok().and_then(|g| g.clone()));
+                                    .or_else(|| io_error.lock().ok().and_then(|g| g.clone()))
+                                    .or_else(take_last_panic);
                                 let reason = match detail {
                                     Some(d) => format!("SSH transport disconnected ({})", d),
                                     None => "SSH transport dropped (channel stream ended)".to_string(),
