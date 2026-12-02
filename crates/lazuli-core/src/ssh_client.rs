@@ -45,6 +45,78 @@ enum PtyCommand {
     Close,
 }
 
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+struct TrackedTcpStream {
+    inner: tokio::net::TcpStream,
+    io_error: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl TrackedTcpStream {
+    fn record_error(&self, msg: String) {
+        if let Ok(mut guard) = self.io_error.lock() {
+            if guard.is_none() {
+                *guard = Some(msg);
+            }
+        }
+    }
+}
+
+impl AsyncRead for TrackedTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        match &res {
+            Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                self.record_error("TCP remote EOF (connection closed by peer/network)".to_string());
+            }
+            Poll::Ready(Err(e)) => {
+                self.record_error(format!("TCP read error: {}", e));
+            }
+            _ => {}
+        }
+        res
+    }
+}
+
+impl AsyncWrite for TrackedTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Err(e)) = &res {
+            self.record_error(format!("TCP write error: {}", e));
+        }
+        res
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let res = Pin::new(&mut self.inner).poll_flush(cx);
+        if let Poll::Ready(Err(e)) = &res {
+            self.record_error(format!("TCP flush error: {}", e));
+        }
+        res
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 pub struct ClientHandler {
     disconnect_reason: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -100,6 +172,7 @@ impl SshSession {
         });
 
         let disconnect_reason = Arc::new(std::sync::Mutex::new(None::<String>));
+        let io_error = Arc::new(std::sync::Mutex::new(None::<String>));
         let handler = ClientHandler {
             disconnect_reason: Arc::clone(&disconnect_reason),
         };
@@ -109,7 +182,12 @@ impl SshSession {
             .with_context(|| format!("Failed to connect to {}:{}", cfg.host, cfg.port))?;
         let _ = tcp.set_nodelay(true);
 
-        let mut handle = client::connect_stream(russh_cfg, tcp, handler)
+        let tracked = TrackedTcpStream {
+            inner: tcp,
+            io_error: Arc::clone(&io_error),
+        };
+
+        let mut handle = client::connect_stream(russh_cfg, tracked, handler)
             .await
             .with_context(|| format!("SSH handshake failed with {}:{}", cfg.host, cfg.port))?;
 
@@ -172,6 +250,7 @@ impl SshSession {
 
         tokio::spawn(async move {
             let mut exit_status: Option<u32> = None;
+            let mut exit_signal: Option<String> = None;
             loop {
                 tokio::select! {
                     cmd = pty_rx.recv() => {
@@ -208,18 +287,38 @@ impl SshSession {
                             Some(ChannelMsg::ExitStatus { exit_status: code }) => {
                                 exit_status = Some(code);
                             }
+                            Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                                exit_signal = Some(format!("{:?}", signal_name));
+                            }
                             Some(ChannelMsg::Eof) => {
                                 // Continue draining remaining messages until Close/None
                             }
-                            Some(ChannelMsg::Close) | None => {
+                            Some(ChannelMsg::Close) => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 let detail = disconnect_reason
                                     .lock()
                                     .ok()
-                                    .and_then(|g| g.clone());
-                                let reason = match (detail, exit_status) {
-                                    (Some(d), _) => format!("SSH session closed ({})", d),
-                                    (None, Some(code)) => format!("SSH shell exited (code {})", code),
-                                    (None, None) => "SSH session closed".to_string(),
+                                    .and_then(|g| g.clone())
+                                    .or_else(|| io_error.lock().ok().and_then(|g| g.clone()));
+                                let reason = match (detail, exit_status, exit_signal) {
+                                    (Some(d), _, _) => format!("SSH channel closed ({})", d),
+                                    (None, Some(code), _) => format!("SSH shell exited (code {})", code),
+                                    (None, None, Some(sig)) => format!("SSH shell killed (signal {})", sig),
+                                    (None, None, None) => "SSH channel closed by server (no exit status)".to_string(),
+                                };
+                                let _ = event_tx.send(SshEvent::Closed(reason));
+                                break;
+                            }
+                            None => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                let detail = disconnect_reason
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone())
+                                    .or_else(|| io_error.lock().ok().and_then(|g| g.clone()));
+                                let reason = match detail {
+                                    Some(d) => format!("SSH transport disconnected ({})", d),
+                                    None => "SSH transport dropped (channel stream ended)".to_string(),
                                 };
                                 let _ = event_tx.send(SshEvent::Closed(reason));
                                 break;
