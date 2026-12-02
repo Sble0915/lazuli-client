@@ -12,10 +12,13 @@ import {
   Pencil,
   PlugZap,
   PanelLeft,
+  Keyboard,
 } from "lucide-react";
 import { HostModal } from "./components/HostModal";
+import { ConnectAuthModal } from "./components/ConnectAuthModal";
 import { TerminalView } from "./components/TerminalView";
 import { SftpBrowser } from "./components/SftpBrowser";
+import { RdpCanvasView } from "./components/RdpCanvasView";
 import type {
   ConnectResponse,
   HostProfile,
@@ -24,14 +27,25 @@ import type {
   ViewMode,
 } from "./types/protocol";
 
+function detectMobileViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    window.innerWidth < 768 ||
+    /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+  );
+}
+
 export function App() {
   const [hosts, setHosts] = useState<HostProfile[]>([]);
   const [tabs, setTabs] = useState<SessionTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
+  const [showCliKeyBar, setShowCliKeyBar] = useState<boolean>(detectMobileViewport);
   const [modalHost, setModalHost] = useState<HostProfile | null | undefined>(undefined);
+  const [authPromptHost, setAuthPromptHost] = useState<HostProfile | null>(null);
+  const [connecting, setConnecting] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -42,8 +56,17 @@ export function App() {
 
   useEffect(() => {
     invoke<HostProfile[]>("hosts_list")
-      .then(setHosts)
+      .then((loaded) => {
+        setHosts(loaded);
+        if (loaded.length === 0) setSidebarOpen(true);
+      })
       .catch(() => {});
+
+    const onResize = () => {
+      setIsMobile(detectMobileViewport());
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
   }, []);
 
   const handleSaveHost = async (profile: HostProfile) => {
@@ -57,19 +80,14 @@ export function App() {
     setHosts(updated);
   };
 
-  const handleConnect = async (host: HostProfile) => {
-    let password: string | null = null;
-    let passphrase: string | null = null;
-
-    if (host.auth_mode === "password") {
-      password = window.prompt(`${host.username}@${host.host} 비밀번호를 입력하세요:`);
-      if (password === null) return;
-    } else {
-      passphrase =
-        window.prompt(`SSH 키 암호(없으면 Enter):`) || null;
-    }
-
-    setConnectingHostId(host.id);
+  const handleConnectSubmit = async (creds: {
+    password: string | null;
+    passphrase: string | null;
+    rdpPassword: string | null;
+  }) => {
+    const host = authPromptHost;
+    if (!host) return;
+    setConnecting(true);
     try {
       const res = await invoke<ConnectResponse>("ssh_connect", {
         req: {
@@ -79,11 +97,13 @@ export function App() {
           rdp_port: host.rdp_port,
           username: host.username,
           auth_mode: host.auth_mode,
-          password,
+          password: creds.password,
+          rdp_password: creds.rdpPassword,
           key_path: host.key_path ?? null,
-          passphrase,
-          cols: 120,
-          rows: 34,
+          key_data: host.key_data ?? null,
+          passphrase: creds.passphrase,
+          cols: isMobile ? 56 : 120,
+          rows: isMobile ? 24 : 34,
         },
       });
 
@@ -92,17 +112,22 @@ export function App() {
         host,
         localRdpPort: res.local_rdp_port,
         remoteRdpPort: res.remote_rdp_port,
+        hasRdpPassword: res.has_rdp_password,
         viewMode: "cli",
         connected: true,
+        rdpLaunched: false,
+        rdpConnectTrigger: 0,
         activeApp: null,
       };
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(res.session_id);
-      showToast(`연결 완료 · RDP 터널 127.0.0.1:${res.local_rdp_port} 자동 활성화`);
+      setAuthPromptHost(null);
+      if (isMobile) setSidebarOpen(false);
+      showToast(`연결 완료 · 내장 RDP 터널(127.0.0.1:${res.local_rdp_port}) 준비됨`);
     } catch (err) {
       showToast(`연결 실패: ${String(err)}`);
     } finally {
-      setConnectingHostId(null);
+      setConnecting(false);
     }
   };
 
@@ -119,11 +144,44 @@ export function App() {
 
   const setTabViewMode = (sessionId: string, viewMode: ViewMode) => {
     setTabs((prev) =>
-      prev.map((t) => (t.sessionId === sessionId ? { ...t, viewMode } : t))
+      prev.map((t) => {
+        if (t.sessionId !== sessionId) return t;
+        const needsRdp = viewMode === "rdp" || viewMode === "split_rdp";
+        const trigger =
+          needsRdp && !t.rdpLaunched ? t.rdpConnectTrigger + 1 : t.rdpConnectTrigger;
+        return {
+          ...t,
+          viewMode,
+          rdpLaunched: t.rdpLaunched || needsRdp,
+          rdpConnectTrigger: trigger,
+        };
+      })
     );
   };
 
-  const launchRdp = async (sessionId: string, title?: string) => {
+  const openEmbeddedRdp = (sessionId: string, preferSplit: boolean, label?: string) => {
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (t.sessionId !== sessionId) return t;
+        const nextMode: ViewMode =
+          preferSplit && !isMobile && window.innerWidth >= 1100 ? "split_rdp" : "rdp";
+        return {
+          ...t,
+          viewMode: nextMode,
+          rdpLaunched: true,
+          rdpConnectTrigger: t.rdpConnectTrigger + 1,
+          activeApp: label ?? t.activeApp,
+        };
+      })
+    );
+    showToast(
+      label
+        ? `단일 앱 RDP 전환 (${label}) — CLI 탭은 백그라운드에 보존됩니다.`
+        : "내장 RDP 탭으로 전환됨 — CLI 탭은 백그라운드에 보존됩니다."
+    );
+  };
+
+  const launchExternalOsRdp = async (sessionId: string, title?: string) => {
     try {
       await invoke<string>("rdp_launch", {
         sessionId,
@@ -131,28 +189,26 @@ export function App() {
         width: 1440,
         height: 900,
       });
-      showToast(
-        title
-          ? `단일 앱 RDP 실행됨 (${title}) — CLI 세션은 그대로 유지됩니다.`
-          : "Desktop RDP 실행됨 — CLI 세션은 그대로 유지됩니다."
-      );
+      showToast("OS 외부 RDP 창이 실행되었습니다.");
     } catch (err) {
-      showToast(`RDP 실행 오류: ${String(err)}`);
+      showToast(`외부 RDP 실행 오류: ${String(err)}`);
     }
   };
 
   const handleOscEvent = (sessionId: string, ev: OscLazuliEvent) => {
     if (ev.type === "ready") {
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.sessionId === sessionId ? { ...t, activeApp: ev.app } : t
-        )
-      );
-      launchRdp(sessionId, ev.app);
+      openEmbeddedRdp(sessionId, true, ev.app);
     } else if (ev.type === "closed") {
       setTabs((prev) =>
         prev.map((t) =>
-          t.sessionId === sessionId ? { ...t, activeApp: null } : t
+          t.sessionId === sessionId
+            ? {
+                ...t,
+                activeApp: null,
+                rdpLaunched: false,
+                viewMode: t.viewMode === "rdp" || t.viewMode === "split_rdp" ? "cli" : t.viewMode,
+              }
+            : t
         )
       );
       showToast(`단일 앱 세션 종료됨 (exit code ${ev.code})`);
@@ -171,10 +227,22 @@ export function App() {
   const activeTab = tabs.find((t) => t.sessionId === activeTabId) ?? null;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#11111b] text-[#cdd6f4]">
-      {/* Left Host Sidebar */}
+    <div className="relative flex h-dvh w-screen overflow-hidden bg-[#11111b] text-[#cdd6f4]">
+      {/* Mobile Backdrop */}
+      {isMobile && sidebarOpen && (
+        <div
+          onClick={() => setSidebarOpen(false)}
+          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs"
+        />
+      )}
+
+      {/* Left Host Sidebar (Drawer on Android/Mobile, Docked on Desktop) */}
       {sidebarOpen && (
-        <aside className="flex w-64 shrink-0 flex-col border-r border-white/10 bg-[#181825]/90">
+        <aside
+          className={`${
+            isMobile ? "fixed inset-y-0 left-0 z-40 w-72 shadow-2xl" : "w-64 shrink-0"
+          } flex flex-col border-r border-white/10 bg-[#181825]`}
+        >
           <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
             <div className="flex items-center gap-2">
               <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-[#89b4fa] to-[#cba6f7] text-xs font-bold text-[#11111b]">
@@ -182,13 +250,23 @@ export function App() {
               </div>
               <span className="text-sm font-semibold tracking-tight">Lazuli Client</span>
             </div>
-            <button
-              onClick={() => setModalHost(null)}
-              title="새 서버 추가"
-              className="rounded-lg bg-[#cba6f7]/15 p-1.5 text-[#cba6f7] hover:bg-[#cba6f7]/25"
-            >
-              <Plus className="h-4 w-4" />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => setModalHost(null)}
+                title="새 서버 추가"
+                className="rounded-lg bg-[#cba6f7]/15 p-1.5 text-[#cba6f7] hover:bg-[#cba6f7]/25"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+              {isMobile && (
+                <button
+                  onClick={() => setSidebarOpen(false)}
+                  className="rounded-lg p-1.5 text-[#a6adc8] hover:bg-white/10"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="flex-1 space-y-1.5 overflow-y-auto p-3">
@@ -202,12 +280,11 @@ export function App() {
               hosts.map((h) => (
                 <div
                   key={h.id}
-                  className="group rounded-xl border border-white/5 bg-[#1e1e2e]/70 p-2.5 transition hover:border-[#cba6f7]/40"
+                  className="group rounded-xl border border-white/5 bg-[#1e1e2e]/80 p-2.5 transition hover:border-[#cba6f7]/40"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <button
-                      disabled={connectingHostId === h.id}
-                      onClick={() => handleConnect(h)}
+                      onClick={() => setAuthPromptHost(h)}
                       className="flex min-w-0 flex-1 items-center gap-2 text-left"
                     >
                       <Server className="h-4 w-4 shrink-0 text-[#89b4fa]" />
@@ -220,18 +297,18 @@ export function App() {
                         </div>
                       </div>
                     </button>
-                    <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                    <div className="flex shrink-0 items-center gap-0.5 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition">
                       <button
                         onClick={() => setModalHost(h)}
-                        className="rounded p-1 text-[#a6adc8] hover:bg-white/10"
+                        className="rounded p-1.5 text-[#a6adc8] hover:bg-white/10"
                       >
-                        <Pencil className="h-3 w-3" />
+                        <Pencil className="h-3.5 w-3.5" />
                       </button>
                       <button
                         onClick={() => handleDeleteHost(h.id)}
-                        className="rounded p-1 text-[#f38ba8] hover:bg-white/10"
+                        className="rounded p-1.5 text-[#f38ba8] hover:bg-white/10"
                       >
-                        <Trash2 className="h-3 w-3" />
+                        <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   </div>
@@ -242,19 +319,19 @@ export function App() {
         </aside>
       )}
 
-      {/* Main Multi-Tab Workspace */}
+      {/* Main Non-Destructive Multi-Tab Workspace */}
       <main className="flex min-w-0 flex-1 flex-col">
-        {/* Top Tab & Action Bar */}
-        <header className="flex h-11 shrink-0 items-center gap-2 border-b border-white/10 bg-[#11111b] px-2.5">
+        {/* Top Session Tab & View Switcher Bar */}
+        <header className="flex h-11 shrink-0 items-center gap-1.5 border-b border-white/10 bg-[#11111b] px-2">
           <button
             onClick={() => setSidebarOpen((v) => !v)}
-            title="사이드바 토글"
+            title="서버 목록"
             className="rounded-lg p-1.5 text-[#a6adc8] hover:bg-white/10 hover:text-white"
           >
             <PanelLeft className="h-4 w-4" />
           </button>
 
-          {/* Non-destructive Multi-Tab Strip */}
+          {/* Session Tabs */}
           <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
             {tabs.map((tab) => {
               const isActive = tab.sessionId === activeTabId;
@@ -262,7 +339,7 @@ export function App() {
                 <div
                   key={tab.sessionId}
                   onClick={() => setActiveTabId(tab.sessionId)}
-                  className={`flex max-w-[200px] cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs transition ${
+                  className={`flex max-w-[160px] shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs transition ${
                     isActive
                       ? "border-[#cba6f7]/45 bg-[#1e1e2e] text-[#cdd6f4]"
                       : "border-transparent bg-transparent text-[#7f849c] hover:bg-white/5"
@@ -288,93 +365,132 @@ export function App() {
             })}
           </div>
 
-          {/* Active Session Controls */}
+          {/* Non-Destructive View Switcher (CLI | RDP | SFTP | Split) */}
           {activeTab && (
-            <div className="flex shrink-0 items-center gap-1.5">
-              <div className="hidden items-center gap-1 rounded-lg border border-white/10 bg-[#181825] px-2 py-1 font-mono text-[10px] text-[#a6e3a1] md:flex">
+            <div className="flex shrink-0 items-center gap-1">
+              <div className="hidden items-center gap-1 rounded-lg border border-white/10 bg-[#181825] px-2 py-1 font-mono text-[10px] text-[#a6e3a1] xl:flex">
                 <PlugZap className="h-3 w-3" />
                 127.0.0.1:{activeTab.localRdpPort}
               </div>
+
+              {(activeTab.viewMode === "cli" ||
+                activeTab.viewMode === "split_rdp" ||
+                activeTab.viewMode === "split_sftp") && (
+                <button
+                  onClick={() => setShowCliKeyBar((v) => !v)}
+                  title="CLI 특수키 바 토글"
+                  className={`rounded-lg border p-1.5 ${
+                    showCliKeyBar
+                      ? "border-[#cba6f7]/40 bg-[#cba6f7]/15 text-[#cba6f7]"
+                      : "border-white/10 text-[#a6adc8]"
+                  }`}
+                >
+                  <Keyboard className="h-3.5 w-3.5" />
+                </button>
+              )}
 
               <div className="flex items-center rounded-xl border border-white/10 bg-[#181825] p-0.5 text-[11px]">
                 <button
                   onClick={() => setTabViewMode(activeTab.sessionId, "cli")}
                   className={`flex items-center gap-1 rounded-lg px-2 py-1 ${
                     activeTab.viewMode === "cli"
-                      ? "bg-[#cba6f7]/20 text-[#cba6f7]"
+                      ? "bg-[#cba6f7]/25 font-semibold text-[#cba6f7]"
                       : "text-[#a6adc8] hover:text-white"
                   }`}
                 >
-                  <TerminalIcon className="h-3.5 w-3.5" /> CLI
+                  <TerminalIcon className="h-3.5 w-3.5" />
+                  <span>CLI</span>
+                </button>
+                <button
+                  onClick={() => setTabViewMode(activeTab.sessionId, "rdp")}
+                  className={`flex items-center gap-1 rounded-lg px-2 py-1 ${
+                    activeTab.viewMode === "rdp"
+                      ? "bg-[#a6e3a1]/25 font-semibold text-[#a6e3a1]"
+                      : "text-[#a6adc8] hover:text-white"
+                  }`}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  <span>RDP</span>
                 </button>
                 <button
                   onClick={() => setTabViewMode(activeTab.sessionId, "sftp")}
                   className={`flex items-center gap-1 rounded-lg px-2 py-1 ${
                     activeTab.viewMode === "sftp"
-                      ? "bg-[#89b4fa]/20 text-[#89b4fa]"
+                      ? "bg-[#89b4fa]/25 font-semibold text-[#89b4fa]"
                       : "text-[#a6adc8] hover:text-white"
                   }`}
                 >
-                  <FolderOpen className="h-3.5 w-3.5" /> SFTP
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>SFTP</span>
                 </button>
                 <button
-                  onClick={() => setTabViewMode(activeTab.sessionId, "split")}
-                  title="데스크톱 분할 뷰 (CLI + SFTP)"
-                  className={`hidden items-center gap-1 rounded-lg px-2 py-1 sm:flex ${
-                    activeTab.viewMode === "split"
-                      ? "bg-[#a6e3a1]/20 text-[#a6e3a1]"
+                  onClick={() =>
+                    setTabViewMode(
+                      activeTab.sessionId,
+                      activeTab.viewMode === "split_rdp" ? "split_sftp" : "split_rdp"
+                    )
+                  }
+                  title="데스크톱 분할 뷰 토글 (CLI+RDP / CLI+SFTP)"
+                  className={`hidden items-center gap-1 rounded-lg px-2 py-1 lg:flex ${
+                    activeTab.viewMode === "split_rdp" || activeTab.viewMode === "split_sftp"
+                      ? "bg-[#f9e2af]/20 font-semibold text-[#f9e2af]"
                       : "text-[#a6adc8] hover:text-white"
                   }`}
                 >
-                  <Columns2 className="h-3.5 w-3.5" /> 분할
+                  <Columns2 className="h-3.5 w-3.5" />
+                  <span>
+                    {activeTab.viewMode === "split_sftp" ? "CLI+SFTP" : "CLI+RDP"}
+                  </span>
                 </button>
               </div>
-
-              <button
-                onClick={() => launchRdp(activeTab.sessionId)}
-                className="flex items-center gap-1.5 rounded-xl bg-[#cba6f7] px-3 py-1.5 text-xs font-semibold text-[#11111b] transition hover:bg-[#b4befe]"
-              >
-                <Monitor className="h-3.5 w-3.5" /> Desktop RDP
-              </button>
             </div>
           )}
         </header>
 
-        {/* Session Content Area (All tabs stay mounted to preserve CLI buffers!) */}
-        <div className="relative flex-1 overflow-hidden">
+        {/* Session Content Area — CLI and Embedded RDP stay mounted across tab switches! */}
+        <div className="relative min-h-0 flex-1 overflow-hidden">
           {tabs.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-[#7f849c]">
+            <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-[#7f849c]">
               <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-[#89b4fa]/20 to-[#cba6f7]/20 text-[#cba6f7]">
-                <TerminalIcon className="h-7 w-7" />
+                <Monitor className="h-7 w-7" />
               </div>
               <div className="text-sm font-medium text-[#cdd6f4]">
-                Lazuli SSH · SFTP · RDP 워크스페이스
+                Lazuli 올인원 워크스페이스 (SSH · SFTP · 내장 RDP)
               </div>
               <p className="max-w-sm text-xs leading-relaxed">
-                좌측에서 서버에 연결하면 백그라운드 RDP 터널이 자동으로 열립니다.
-                <br />
-                CLI에서 <code className="rounded bg-white/10 px-1 text-[#cba6f7]">lazuli-app &lt;앱&gt;</code>을 입력하거나 상단 <strong>Desktop RDP</strong> 버튼을 눌러 바로 GUI를 실행하세요.
+                서버에 연결하면 SSH CLI, SFTP 파일 탐색기, 그리고 <strong>내장 IronRDP 그래픽 탭</strong>을 한 앱에서 즉시 전환할 수 있습니다.
               </p>
+              <button
+                onClick={() => setSidebarOpen(true)}
+                className="mt-1 rounded-xl bg-[#cba6f7] px-4 py-2 text-xs font-semibold text-[#11111b]"
+              >
+                서버 선택 / 추가
+              </button>
             </div>
           ) : (
             tabs.map((tab) => {
               const isActive = tab.sessionId === activeTabId;
-              const showCli = tab.viewMode === "cli" || tab.viewMode === "split";
-              const showSftp = tab.viewMode === "sftp" || tab.viewMode === "split";
+              const isSplit =
+                tab.viewMode === "split_rdp" || tab.viewMode === "split_sftp";
+              const showCli = tab.viewMode === "cli" || isSplit;
+              const showRdp = tab.viewMode === "rdp" || tab.viewMode === "split_rdp";
+              const showSftp = tab.viewMode === "sftp" || tab.viewMode === "split_sftp";
 
               return (
                 <div
                   key={tab.sessionId}
                   className={`absolute inset-0 flex ${isActive ? "" : "hidden"}`}
                 >
+                  {/* SSH CLI Pane (never unmounted!) */}
                   <div
                     className={`h-full min-w-0 ${
-                      tab.viewMode === "split" ? "w-1/2 border-r border-white/10" : "w-full"
+                      isSplit ? "w-5/12 border-r border-white/10" : "w-full"
                     } ${showCli ? "" : "hidden"}`}
                   >
                     <TerminalView
                       sessionId={tab.sessionId}
                       visible={isActive && showCli}
+                      showKeyBar={showCliKeyBar}
                       onOscEvent={(ev) => handleOscEvent(tab.sessionId, ev)}
                       onSessionClosed={() =>
                         setTabs((prev) =>
@@ -387,10 +503,35 @@ export function App() {
                       }
                     />
                   </div>
+
+                  {/* Embedded IronRDP Pane (stays mounted once launched so switching CLI <-> RDP is instant!) */}
+                  {tab.rdpLaunched && (
+                    <div
+                      className={`h-full min-w-0 ${
+                        isSplit ? "w-7/12" : "w-full"
+                      } ${showRdp ? "" : "hidden"}`}
+                    >
+                      <RdpCanvasView
+                        sessionId={tab.sessionId}
+                        hasCachedPassword={tab.hasRdpPassword}
+                        connectTrigger={tab.rdpConnectTrigger}
+                        visible={isActive && showRdp}
+                        isMobile={isMobile}
+                        onLaunchExternal={() =>
+                          launchExternalOsRdp(tab.sessionId, tab.activeApp ?? undefined)
+                        }
+                        onRdpClosed={(reason) => {
+                          showToast(`RDP 연결 종료: ${reason}`);
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {/* SFTP File Browser Pane */}
                   {showSftp && (
                     <div
                       className={`h-full min-w-0 ${
-                        tab.viewMode === "split" ? "w-1/2" : "w-full"
+                        isSplit ? "w-7/12" : "w-full"
                       }`}
                     >
                       <SftpBrowser
@@ -406,9 +547,8 @@ export function App() {
             })
           )}
 
-          {/* Non-intrusive Toast */}
           {toast && (
-            <div className="pointer-events-none absolute bottom-4 right-4 z-40 rounded-xl border border-[#cba6f7]/40 bg-[#1e1e2e]/95 px-4 py-2.5 text-xs text-[#cdd6f4] shadow-xl backdrop-blur-md">
+            <div className="pointer-events-none absolute bottom-14 right-3 left-3 sm:left-auto sm:bottom-4 sm:max-w-sm z-40 rounded-xl border border-[#cba6f7]/40 bg-[#1e1e2e]/95 px-4 py-2.5 text-xs text-[#cdd6f4] shadow-xl backdrop-blur-md">
               {toast}
             </div>
           )}
@@ -420,6 +560,15 @@ export function App() {
           initial={modalHost}
           onClose={() => setModalHost(undefined)}
           onSave={handleSaveHost}
+        />
+      )}
+
+      {authPromptHost && (
+        <ConnectAuthModal
+          host={authPromptHost}
+          connecting={connecting}
+          onCancel={() => !connecting && setAuthPromptHost(null)}
+          onSubmit={handleConnectSubmit}
         />
       )}
     </div>

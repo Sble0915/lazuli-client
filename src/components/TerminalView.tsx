@@ -1,14 +1,16 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { parseOsc777 } from "../utils/osc";
+import { MobileKeyBar } from "./MobileKeyBar";
 import type { OscLazuliEvent } from "../types/protocol";
 
 interface TerminalViewProps {
   sessionId: string;
   visible: boolean;
+  showKeyBar: boolean;
   onOscEvent: (event: OscLazuliEvent) => void;
   onSessionClosed: (reason: string) => void;
 }
@@ -16,6 +18,7 @@ interface TerminalViewProps {
 export const TerminalView: React.FC<TerminalViewProps> = ({
   sessionId,
   visible,
+  showKeyBar,
   onOscEvent,
   onSessionClosed,
 }) => {
@@ -24,9 +27,19 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const termRef = useRef<Terminal | null>(null);
   const onOscRef = useRef(onOscEvent);
   const onClosedRef = useRef(onSessionClosed);
+  const [ctrlSticky, setCtrlSticky] = useState(false);
+  const [altSticky, setAltSticky] = useState(false);
+  const ctrlRef = useRef(false);
+  const altRef = useRef(false);
 
+  ctrlRef.current = ctrlSticky;
+  altRef.current = altSticky;
   onOscRef.current = onOscEvent;
   onClosedRef.current = onSessionClosed;
+
+  const sendToSsh = (raw: string) => {
+    invoke("ssh_write", { sessionId, data: raw }).catch(() => {});
+  };
 
   useEffect(() => {
     const el = containerRef.current;
@@ -69,7 +82,6 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     termRef.current = term;
     fitRef.current = fit;
 
-    // Intercept Lazuli OSC 777 signals emitted by `lazuli-app`
     const oscDisposable = term.parser.registerOscHandler(777, (data) => {
       const parsed = parseOsc777(data);
       if (parsed) {
@@ -79,8 +91,20 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       return false;
     });
 
-    const dataDisposable = term.onData((data) => {
-      invoke("ssh_write", { sessionId, data }).catch(() => {});
+    const dataDisposable = term.onData((input) => {
+      let out = input;
+      if (ctrlRef.current && out.length === 1) {
+        const code = out.toUpperCase().charCodeAt(0);
+        if (code >= 64 && code <= 95) {
+          out = String.fromCharCode(code - 64);
+        }
+        setCtrlSticky(false);
+      }
+      if (altRef.current) {
+        out = `\x1b${out}`;
+        setAltSticky(false);
+      }
+      invoke("ssh_write", { sessionId, data: out }).catch(() => {});
     });
 
     const resizeObserver = new ResizeObserver(() => {
@@ -94,7 +118,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           rows: termRef.current.rows,
         }).catch(() => {});
       } catch {
-        // Ignore transient resize errors during tab transitions
+        // Ignore transient resize errors
       }
     });
     resizeObserver.observe(el);
@@ -148,15 +172,26 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         } catch {
           // ignore
         }
-      }, 40);
+      }, 50);
       return () => window.clearTimeout(timer);
     }
-  }, [visible, sessionId]);
+  }, [visible, showKeyBar, sessionId]);
 
   return (
-    <div
-      ref={containerRef}
-      className="h-full w-full overflow-hidden bg-[#181825]"
-    />
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[#181825]">
+      <div ref={containerRef} className="min-h-0 flex-1 overflow-hidden" />
+      {showKeyBar && (
+        <MobileKeyBar
+          ctrlActive={ctrlSticky}
+          altActive={altSticky}
+          onToggleCtrl={() => setCtrlSticky((v) => !v)}
+          onToggleAlt={() => setAltSticky((v) => !v)}
+          onSendRaw={(seq) => {
+            sendToSsh(seq);
+            termRef.current?.focus();
+          }}
+        />
+      )}
+    </div>
   );
 };

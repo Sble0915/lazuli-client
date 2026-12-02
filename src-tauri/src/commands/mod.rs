@@ -5,17 +5,21 @@ use lazuli_core::sftp_client::{
     sftp_rename as core_sftp_rename, sftp_upload as core_sftp_upload,
 };
 use lazuli_core::{
-    LocalTunnel, RdpFileOptions, SftpEntry, SshAuth, SshConfig, SshEvent, SshSession,
+    EmbeddedRdpSession, LocalTunnel, RdpConnectConfig, RdpFileOptions, RdpFrameEvent,
+    RdpInputCommand, SftpEntry, SshAuth, SshConfig, SshEvent, SshSession,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::platform;
-use crate::state::{hosts_store_path, load_hosts, save_hosts, ActiveSession, AppState, HostProfile};
+use crate::state::{
+    hosts_store_path, load_hosts, save_hosts, ActiveRdp, ActiveSession, AppState, HostProfile,
+};
 
 #[derive(Debug, Clone, Serialize)]
 struct SshDataPayload {
@@ -34,6 +38,7 @@ pub struct ConnectResponse {
     pub session_id: String,
     pub local_rdp_port: u16,
     pub remote_rdp_port: u16,
+    pub has_rdp_password: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,7 +56,9 @@ pub struct ConnectRequest {
     pub username: String,
     pub auth_mode: String,
     pub password: Option<String>,
+    pub rdp_password: Option<String>,
     pub key_path: Option<String>,
+    pub key_data: Option<String>,
     pub passphrase: Option<String>,
     pub cols: u32,
     pub rows: u32,
@@ -99,9 +106,16 @@ pub async fn ssh_connect(
     state: State<'_, AppState>,
     req: ConnectRequest,
 ) -> Result<ConnectResponse, String> {
+    let cached_password = if req.auth_mode == "private_key" {
+        req.rdp_password.clone().filter(|p| !p.is_empty())
+    } else {
+        req.password.clone().filter(|p| !p.is_empty())
+    };
+
     let auth = if req.auth_mode == "private_key" {
         SshAuth::PrivateKey {
-            key_path: req.key_path.unwrap_or_else(|| "~/.ssh/id_ed25519".to_string()),
+            key_path: req.key_path,
+            key_data: req.key_data,
             passphrase: req.passphrase,
         }
     } else {
@@ -115,8 +129,8 @@ pub async fn ssh_connect(
         port: req.ssh_port,
         username: req.username.clone(),
         auth,
-        cols: req.cols.max(40),
-        rows: req.rows.max(12),
+        cols: req.cols.max(30),
+        rows: req.rows.max(10),
     };
 
     let session_id = Uuid::new_v4().to_string();
@@ -133,6 +147,7 @@ pub async fn ssh_connect(
         .await
         .map_err(|e| format!("{:#}", e))?;
     let local_rdp_port = tunnel.local_port;
+    let has_rdp_password = cached_password.is_some();
 
     let app_clone = app.clone();
     let sid_clone = session_id.clone();
@@ -168,6 +183,7 @@ pub async fn ssh_connect(
         ActiveSession {
             host_id: req.host_id,
             username: req.username,
+            cached_password,
             ssh,
             tunnel,
         },
@@ -177,6 +193,7 @@ pub async fn ssh_connect(
         session_id,
         local_rdp_port,
         remote_rdp_port,
+        has_rdp_password,
     })
 }
 
@@ -212,6 +229,21 @@ pub async fn ssh_disconnect(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
+    // Close any embedded RDP sessions attached to this SSH session first
+    {
+        let mut rdp_map = state.rdp_sessions.lock().await;
+        let to_close: Vec<String> = rdp_map
+            .iter()
+            .filter(|(_, v)| v.parent_session_id == session_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for rdp_id in to_close {
+            if let Some(active_rdp) = rdp_map.remove(&rdp_id) {
+                active_rdp.rdp.close();
+            }
+        }
+    }
+
     let removed = state.sessions.lock().await.remove(&session_id);
     if let Some(mut sess) = removed {
         sess.tunnel.stop();
@@ -233,6 +265,7 @@ pub async fn tunnel_info(
         session_id,
         local_rdp_port: sess.tunnel.local_port,
         remote_rdp_port: sess.tunnel.remote_port,
+        has_rdp_password: sess.cached_password.is_some(),
     })
 }
 
@@ -400,4 +433,96 @@ pub async fn rdp_launch(
 
     let path = platform::launch_external_rdp(&opts).map_err(|e| format!("{:#}", e))?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn rdp_embedded_connect(
+    state: State<'_, AppState>,
+    session_id: String,
+    width: u16,
+    height: u16,
+    password: Option<String>,
+    on_event: Channel<RdpFrameEvent>,
+) -> Result<String, String> {
+    let (local_port, username, resolved_password) = {
+        let mut sessions = state.sessions.lock().await;
+        let sess = sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| "SSH session not found".to_string())?;
+        if let Some(ref pw) = password {
+            if !pw.is_empty() {
+                sess.cached_password = Some(pw.clone());
+            }
+        }
+        let pw = password
+            .filter(|s| !s.is_empty())
+            .or_else(|| sess.cached_password.clone())
+            .unwrap_or_default();
+        (sess.tunnel.local_port, sess.username.clone(), pw)
+    };
+
+    // Close any prior embedded RDP session for this parent SSH session to avoid conflict
+    {
+        let mut rdp_map = state.rdp_sessions.lock().await;
+        let existing_ids: Vec<String> = rdp_map
+            .iter()
+            .filter(|(_, v)| v.parent_session_id == session_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for old_id in existing_ids {
+            if let Some(old) = rdp_map.remove(&old_id) {
+                old.rdp.close();
+            }
+        }
+    }
+
+    let rdp_id = Uuid::new_v4().to_string();
+    let cfg = RdpConnectConfig {
+        host: "127.0.0.1".to_string(),
+        port: local_port,
+        username,
+        password: resolved_password,
+        width,
+        height,
+    };
+
+    let rdp = EmbeddedRdpSession::connect(cfg, move |ev| {
+        let _ = on_event.send(ev);
+    })
+    .await
+    .map_err(|e| format!("{:#}", e))?;
+
+    state.rdp_sessions.lock().await.insert(
+        rdp_id.clone(),
+        ActiveRdp {
+            parent_session_id: session_id,
+            rdp,
+        },
+    );
+
+    Ok(rdp_id)
+}
+
+#[tauri::command]
+pub async fn rdp_embedded_input(
+    state: State<'_, AppState>,
+    rdp_id: String,
+    cmd: RdpInputCommand,
+) -> Result<(), String> {
+    let rdp_map = state.rdp_sessions.lock().await;
+    if let Some(active) = rdp_map.get(&rdp_id) {
+        active.rdp.send_input(cmd).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_embedded_disconnect(
+    state: State<'_, AppState>,
+    rdp_id: String,
+) -> Result<(), String> {
+    if let Some(active) = state.rdp_sessions.lock().await.remove(&rdp_id) {
+        active.rdp.close();
+    }
+    Ok(())
 }

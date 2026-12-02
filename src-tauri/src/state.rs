@@ -1,4 +1,4 @@
-use lazuli_core::{LocalTunnel, SshSession};
+use lazuli_core::{EmbeddedRdpSession, LocalTunnel, SshSession};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,24 +14,35 @@ pub struct HostProfile {
     pub rdp_port: u16,
     pub username: String,
     pub auth_mode: String, // "password" | "private_key"
+    #[serde(default)]
     pub key_path: Option<String>,
+    #[serde(default)]
+    pub key_data: Option<String>,
 }
 
 pub struct ActiveSession {
     pub host_id: String,
     pub username: String,
+    pub cached_password: Option<String>,
     pub ssh: Arc<SshSession>,
     pub tunnel: LocalTunnel,
 }
 
+pub struct ActiveRdp {
+    pub parent_session_id: String,
+    pub rdp: EmbeddedRdpSession,
+}
+
 pub struct AppState {
     pub sessions: Mutex<HashMap<String, ActiveSession>>,
+    pub rdp_sessions: Mutex<HashMap<String, ActiveRdp>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            rdp_sessions: Mutex::new(HashMap::new()),
         }
     }
 }

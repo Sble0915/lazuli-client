@@ -17,7 +17,11 @@ export const HostModal: React.FC<HostModalProps> = ({ initial, onClose, onSave }
   const [authMode, setAuthMode] = useState<"password" | "private_key">(
     initial?.auth_mode ?? "password"
   );
+  const [keySource, setKeySource] = useState<"pem" | "path">(
+    initial?.key_data ? "pem" : "path"
+  );
   const [keyPath, setKeyPath] = useState(initial?.key_path ?? "~/.ssh/id_ed25519");
+  const [keyData, setKeyData] = useState(initial?.key_data ?? "");
   const [saving, setSaving] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -27,13 +31,16 @@ export const HostModal: React.FC<HostModalProps> = ({ initial, onClose, onSave }
     try {
       await onSave({
         id: initial?.id ?? "",
-        name: name.trim() || `${username}@${host.trim()}`,
+        name: name.trim() || `${username.trim()}@${host.trim()}`,
         host: host.trim(),
         ssh_port: Number.parseInt(sshPort, 10) || 22,
         rdp_port: Number.parseInt(rdpPort, 10) || 3389,
         username: username.trim(),
         auth_mode: authMode,
-        key_path: authMode === "private_key" ? keyPath.trim() : null,
+        key_path:
+          authMode === "private_key" && keySource === "path" ? keyPath.trim() : null,
+        key_data:
+          authMode === "private_key" && keySource === "pem" ? keyData.trim() : null,
       });
       onClose();
     } finally {
@@ -42,9 +49,9 @@ export const HostModal: React.FC<HostModalProps> = ({ initial, onClose, onSave }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
-      <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#181825] p-6 shadow-2xl">
-        <div className="mb-5 flex items-center justify-between">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4 overflow-y-auto">
+      <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#181825] p-5 shadow-2xl my-auto">
+        <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#cba6f7]/15 text-[#cba6f7]">
               <Server className="h-5 w-5" />
@@ -61,7 +68,7 @@ export const HostModal: React.FC<HostModalProps> = ({ initial, onClose, onSave }
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4 text-sm">
+        <form onSubmit={handleSubmit} className="space-y-3.5 text-sm">
           <div>
             <label className="mb-1 block text-xs text-[#a6adc8]">표시 이름</label>
             <input
@@ -108,11 +115,12 @@ export const HostModal: React.FC<HostModalProps> = ({ initial, onClose, onSave }
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-[#a6adc8]">원격 RDP 포트</label>
+              <label className="mb-1 block text-xs text-[#a6adc8]">서버 xrdp 포트</label>
               <input
                 type="number"
                 value={rdpPort}
                 onChange={(e) => setRdpPort(e.target.value)}
+                title="원격 Ubuntu 서버의 xrdp 포트 (기본값: 3389)"
                 className="w-full rounded-xl border border-white/10 bg-[#11111b] px-3 py-2 text-[#cdd6f4] outline-none focus:border-[#cba6f7]"
               />
             </div>
@@ -147,15 +155,48 @@ export const HostModal: React.FC<HostModalProps> = ({ initial, onClose, onSave }
           </div>
 
           {authMode === "private_key" && (
-            <div>
-              <label className="mb-1 block text-xs text-[#a6adc8]">개인키 경로</label>
-              <input
-                type="text"
-                value={keyPath}
-                onChange={(e) => setKeyPath(e.target.value)}
-                placeholder="~/.ssh/id_ed25519"
-                className="w-full rounded-xl border border-white/10 bg-[#11111b] px-3 py-2 font-mono text-xs text-[#cdd6f4] outline-none focus:border-[#cba6f7]"
-              />
+            <div className="space-y-2">
+              <div className="flex gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setKeySource("pem")}
+                  className={`rounded-lg px-2.5 py-1 ${
+                    keySource === "pem"
+                      ? "bg-[#89b4fa]/20 text-[#89b4fa]"
+                      : "text-[#7f849c] hover:text-[#cdd6f4]"
+                  }`}
+                >
+                  키 내용 붙여넣기 (모바일 권장)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setKeySource("path")}
+                  className={`rounded-lg px-2.5 py-1 ${
+                    keySource === "path"
+                      ? "bg-[#89b4fa]/20 text-[#89b4fa]"
+                      : "text-[#7f849c] hover:text-[#cdd6f4]"
+                  }`}
+                >
+                  파일 경로 (PC)
+                </button>
+              </div>
+              {keySource === "pem" ? (
+                <textarea
+                  rows={4}
+                  value={keyData}
+                  onChange={(e) => setKeyData(e.target.value)}
+                  placeholder="-----BEGIN OPENSSH PRIVATE KEY-----..."
+                  className="w-full rounded-xl border border-white/10 bg-[#11111b] p-2.5 font-mono text-[11px] text-[#cdd6f4] outline-none focus:border-[#cba6f7]"
+                />
+              ) : (
+                <input
+                  type="text"
+                  value={keyPath}
+                  onChange={(e) => setKeyPath(e.target.value)}
+                  placeholder="~/.ssh/id_ed25519"
+                  className="w-full rounded-xl border border-white/10 bg-[#11111b] px-3 py-2 font-mono text-xs text-[#cdd6f4] outline-none focus:border-[#cba6f7]"
+                />
+              )}
             </div>
           )}
 

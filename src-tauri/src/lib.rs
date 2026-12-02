@@ -25,6 +25,9 @@ pub fn run() {
             commands::sftp_upload,
             commands::sftp_download,
             commands::rdp_launch,
+            commands::rdp_embedded_connect,
+            commands::rdp_embedded_input,
+            commands::rdp_embedded_disconnect,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lazuli Client");

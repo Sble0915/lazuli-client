@@ -17,7 +17,8 @@ pub enum SshAuth {
         password: String,
     },
     PrivateKey {
-        key_path: String,
+        key_path: Option<String>,
+        key_data: Option<String>,
         passphrase: Option<String>,
     },
 }
@@ -54,7 +55,6 @@ impl client::Handler for ClientHandler {
         &mut self,
         _server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
-        // MVP accepts host key; Phase 2 will add known_hosts TOFU verification UI.
         Ok(true)
     }
 }
@@ -86,11 +86,19 @@ impl SshSession {
                 .context("SSH password authentication failed")?,
             SshAuth::PrivateKey {
                 key_path,
+                key_data,
                 passphrase,
             } => {
-                let expanded = expand_tilde(key_path);
-                let key_pair = russh_keys::load_secret_key(&expanded, passphrase.as_deref())
-                    .with_context(|| format!("Failed to load SSH private key: {}", expanded.display()))?;
+                let key_pair = if let Some(pem) = key_data.as_deref().filter(|s| !s.trim().is_empty()) {
+                    russh_keys::decode_secret_key(pem.trim(), passphrase.as_deref())
+                        .context("Failed to decode pasted SSH private key")?
+                } else if let Some(path) = key_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let expanded = expand_tilde(path);
+                    russh_keys::load_secret_key(&expanded, passphrase.as_deref())
+                        .with_context(|| format!("Failed to load SSH private key: {}", expanded.display()))?
+                } else {
+                    return Err(anyhow!("No SSH private key path or PEM content provided"));
+                };
                 let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key_pair), None)
                     .map_err(|e| anyhow!("Invalid SSH key hash algorithm: {:?}", e))?;
                 handle

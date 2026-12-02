@@ -7,12 +7,14 @@ export interface HostProfile {
   username: string;
   auth_mode: "password" | "private_key";
   key_path?: string | null;
+  key_data?: string | null;
 }
 
 export interface ConnectResponse {
   session_id: string;
   local_rdp_port: number;
   remote_rdp_port: number;
+  has_rdp_password: boolean;
 }
 
 export interface SftpEntry {
@@ -38,18 +40,42 @@ export interface SftpTransferProgress {
   done: boolean;
 }
 
-export type ViewMode = "cli" | "sftp" | "split";
+export type ViewMode = "cli" | "rdp" | "sftp" | "split_rdp" | "split_sftp";
 
 export interface SessionTab {
   sessionId: string;
   host: HostProfile;
   localRdpPort: number;
   remoteRdpPort: number;
+  hasRdpPassword: boolean;
   viewMode: ViewMode;
   connected: boolean;
+  rdpLaunched: boolean;
+  rdpConnectTrigger: number;
   activeApp?: string | null;
 }
 
 export type OscLazuliEvent =
   | { type: "ready"; id: string; app: string; port: number }
   | { type: "closed"; id: string; code: number };
+
+export type RdpFrameEvent =
+  | { type: "desktop_size"; width: number; height: number }
+  | {
+      type: "dirty_rect";
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      rgba_b64: string;
+    }
+  | { type: "closed"; reason: string };
+
+export type RdpInputCommand =
+  | { type: "mouse_move"; x: number; y: number }
+  | { type: "mouse_button"; x: number; y: number; button: number; pressed: boolean }
+  | { type: "mouse_wheel"; x: number; y: number; delta_x: number; delta_y: number }
+  | { type: "key_scancode"; scancode: number; extended: boolean; pressed: boolean }
+  | { type: "unicode_text"; text: string }
+  | { type: "resize"; width: number; height: number }
+  | { type: "close" };
