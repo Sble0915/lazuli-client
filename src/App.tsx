@@ -44,6 +44,7 @@ export function App() {
   const [showCliKeyBar, setShowCliKeyBar] = useState<boolean>(detectMobileViewport);
   const [modalHost, setModalHost] = useState<HostProfile | null | undefined>(undefined);
   const [authPromptHost, setAuthPromptHost] = useState<HostProfile | null>(null);
+  const [deleteConfirmHost, setDeleteConfirmHost] = useState<HostProfile | null>(null);
   const [connecting, setConnecting] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -297,16 +298,24 @@ export function App() {
                         </div>
                       </div>
                     </button>
-                    <div className="flex shrink-0 items-center gap-0.5 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition">
+                    <div
+                      className={`flex shrink-0 items-center gap-0.5 transition ${
+                        isMobile ? "opacity-100" : "opacity-65 group-hover:opacity-100"
+                      }`}
+                    >
                       <button
+                        type="button"
                         onClick={() => setModalHost(h)}
-                        className="rounded p-1.5 text-[#a6adc8] hover:bg-white/10"
+                        title="서버 설정 수정"
+                        className="rounded p-1.5 text-[#a6adc8] hover:bg-white/10 hover:text-white"
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
                       <button
-                        onClick={() => handleDeleteHost(h.id)}
-                        className="rounded p-1.5 text-[#f38ba8] hover:bg-white/10"
+                        type="button"
+                        onClick={() => setDeleteConfirmHost(h)}
+                        title="서버 삭제"
+                        className="rounded p-1.5 text-[#f38ba8] hover:bg-[#f38ba8]/15"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -570,6 +579,39 @@ export function App() {
           onCancel={() => !connecting && setAuthPromptHost(null)}
           onSubmit={handleConnectSubmit}
         />
+      )}
+
+      {deleteConfirmHost && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-xs rounded-2xl border border-white/10 bg-[#181825] p-5 shadow-2xl">
+            <h3 className="text-sm font-semibold text-[#cdd6f4]">서버 프로필 삭제</h3>
+            <p className="mt-2 text-xs leading-relaxed text-[#a6adc8]">
+              <strong className="text-[#f38ba8]">{deleteConfirmHost.name}</strong>{" "}
+              ({deleteConfirmHost.username}@{deleteConfirmHost.host}) 항목을 삭제하시겠습니까?
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmHost(null)}
+                className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-[#bac2de] hover:bg-white/5"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = deleteConfirmHost;
+                  setDeleteConfirmHost(null);
+                  await handleDeleteHost(target.id);
+                  showToast(`서버 '${target.name}' 삭제됨`);
+                }}
+                className="rounded-lg bg-[#f38ba8] px-3 py-1.5 text-xs font-semibold text-[#11111b] hover:opacity-90"
+              >
+                삭제
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
