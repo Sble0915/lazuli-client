@@ -18,6 +18,14 @@ pub struct HostProfile {
     pub key_path: Option<String>,
     #[serde(default)]
     pub key_data: Option<String>,
+    #[serde(default)]
+    pub save_password: bool,
+    #[serde(default)]
+    pub saved_password: Option<String>,
+    #[serde(default)]
+    pub saved_passphrase: Option<String>,
+    #[serde(default)]
+    pub saved_rdp_password: Option<String>,
 }
 
 pub struct ActiveSession {
@@ -65,5 +73,11 @@ pub fn save_hosts(path: &PathBuf, hosts: &[HostProfile]) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(hosts).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    std::fs::write(path, json).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }

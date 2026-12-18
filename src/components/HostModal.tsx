@@ -22,13 +22,20 @@ export const HostModal: React.FC<HostModalProps> = ({ initial, onClose, onSave }
   );
   const [keyPath, setKeyPath] = useState(initial?.key_path ?? "~/.ssh/id_ed25519");
   const [keyData, setKeyData] = useState(initial?.key_data ?? "");
+  const [clearSavedPassword, setClearSavedPassword] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  const hasSavedCreds = Boolean(
+    initial?.save_password &&
+      (initial?.saved_password || initial?.saved_passphrase || initial?.saved_rdp_password)
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!host.trim() || !username.trim()) return;
     setSaving(true);
     try {
+      const keepSaved = Boolean(initial?.save_password) && !clearSavedPassword;
       await onSave({
         id: initial?.id ?? "",
         name: name.trim() || `${username.trim()}@${host.trim()}`,
@@ -41,6 +48,10 @@ export const HostModal: React.FC<HostModalProps> = ({ initial, onClose, onSave }
           authMode === "private_key" && keySource === "path" ? keyPath.trim() : null,
         key_data:
           authMode === "private_key" && keySource === "pem" ? keyData.trim() : null,
+        save_password: keepSaved,
+        saved_password: keepSaved ? initial?.saved_password ?? null : null,
+        saved_passphrase: keepSaved ? initial?.saved_passphrase ?? null : null,
+        saved_rdp_password: keepSaved ? initial?.saved_rdp_password ?? null : null,
       });
       onClose();
     } finally {
@@ -198,6 +209,18 @@ export const HostModal: React.FC<HostModalProps> = ({ initial, onClose, onSave }
                 />
               )}
             </div>
+          )}
+
+          {hasSavedCreds && (
+            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-[#11111b]/70 px-3 py-2 text-xs">
+              <span className="text-[#a6adc8]">저장된 비밀번호 삭제</span>
+              <input
+                type="checkbox"
+                checked={clearSavedPassword}
+                onChange={(e) => setClearSavedPassword(e.target.checked)}
+                className="h-4 w-4 accent-[#f38ba8]"
+              />
+            </label>
           )}
 
           <div className="flex justify-end gap-2 pt-2">

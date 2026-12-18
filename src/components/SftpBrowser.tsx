@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   Folder,
@@ -13,7 +14,6 @@ import {
   ArrowUp,
   Eye,
   EyeOff,
-  ExternalLink,
   CheckCircle2,
 } from "lucide-react";
 import type {
@@ -24,7 +24,6 @@ import type {
 
 interface SftpBrowserProps {
   sessionId: string;
-  onOpenInRemoteGui: (remotePath: string) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -34,11 +33,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export const SftpBrowser: React.FC<SftpBrowserProps> = ({
-  sessionId,
-  onOpenInRemoteGui,
-}) => {
+export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
   const [cwd, setCwd] = useState(".");
+  const cwdRef = useRef(".");
+  cwdRef.current = cwd;
   const [entries, setEntries] = useState<SftpEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -48,6 +46,7 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
   const [deleting, setDeleting] = useState(false);
   const [mkdirOpen, setMkdirOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
+  const [isDragging, setIsDragging] = useState(false);
   const transferTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -99,6 +98,65 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
       unlisten?.();
     };
   }, []);
+
+  // Native OS file drag-and-drop upload for Windows & macOS
+  useEffect(() => {
+    if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) return;
+
+    let cancelled = false;
+    let unlistenDrop: (() => void) | null = null;
+
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setIsDragging(true);
+        } else if (payload.type === "leave") {
+          setIsDragging(false);
+        } else if (payload.type === "drop") {
+          setIsDragging(false);
+          const paths = payload.paths ?? [];
+          if (paths.length === 0) return;
+
+          setError(null);
+          const baseDir = cwdRef.current;
+          const errors: string[] = [];
+          for (const localPath of paths) {
+            const filename = localPath.split(/[\\/]/).pop() || "upload.bin";
+            const remotePath =
+              baseDir === "/"
+                ? `/${filename}`
+                : `${baseDir.replace(/\/+$/, "")}/${filename}`;
+            try {
+              await invoke("sftp_upload", {
+                sessionId,
+                localPath,
+                remotePath,
+              });
+            } catch (err) {
+              errors.push(`${filename}: ${String(err)}`);
+            }
+          }
+          if (errors.length > 0) {
+            setError(`일부 파일 업로드 실패 — ${errors.join(" / ")}`);
+          }
+          loadDir(baseDir);
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenDrop = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlistenDrop?.();
+    };
+  }, [sessionId, loadDir]);
 
   const handleGoUp = () => {
     if (cwd === "/") return;
@@ -356,22 +414,13 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
                   <td className="px-2 py-1.5 text-right">
                     <div className="flex items-center justify-end gap-1 opacity-75 group-hover:opacity-100">
                       {!entry.is_dir && (
-                        <>
-                          <button
-                            onClick={() => onOpenInRemoteGui(entry.path)}
-                            title="원격 단일 앱 RDP로 열기 (lazuli-app xdg-open)"
-                            className="rounded p-1 text-[#a6e3a1] hover:bg-white/10"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            onClick={() => handleDownload(entry)}
-                            title="다운로드"
-                            className="rounded p-1 text-[#89b4fa] hover:bg-white/10"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                          </button>
-                        </>
+                        <button
+                          onClick={() => handleDownload(entry)}
+                          title="다운로드"
+                          className="rounded p-1 text-[#89b4fa] hover:bg-white/10"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </button>
                       )}
                       <button
                         onClick={() => setDeleteTarget(entry)}
@@ -388,6 +437,17 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
           </table>
         )}
       </div>
+
+      {/* Drag & Drop Upload Overlay (Windows / macOS) */}
+      {isDragging && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 border-2 border-dashed border-[#89b4fa] bg-[#11111b]/85 backdrop-blur-xs">
+          <Upload className="h-8 w-8 text-[#89b4fa]" />
+          <div className="text-sm font-semibold text-[#cdd6f4]">
+            여기에 파일을 놓아 업로드
+          </div>
+          <div className="font-mono text-[11px] text-[#a6adc8]">{cwd}</div>
+        </div>
+      )}
 
       {/* Delete Confirmation Modal (replaces non-blocking WebView2 window.confirm) */}
       {deleteTarget && (

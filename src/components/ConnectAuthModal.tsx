@@ -1,37 +1,47 @@
 import React, { useState } from "react";
-import { Lock, KeyRound, X } from "lucide-react";
+import { Lock, KeyRound, X, AlertCircle } from "lucide-react";
 import type { HostProfile } from "../types/protocol";
 
 interface ConnectAuthModalProps {
   host: HostProfile;
   connecting: boolean;
+  errorMessage?: string | null;
   onCancel: () => void;
   onSubmit: (creds: {
     password: string | null;
     passphrase: string | null;
     rdpPassword: string | null;
+    savePassword: boolean;
   }) => void;
 }
 
 export const ConnectAuthModal: React.FC<ConnectAuthModalProps> = ({
   host,
   connecting,
+  errorMessage,
   onCancel,
   onSubmit,
 }) => {
   const [password, setPassword] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [rdpPassword, setRdpPassword] = useState("");
+  const [savePassword, setSavePassword] = useState<boolean>(Boolean(host.save_password));
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (host.auth_mode === "password") {
-      onSubmit({ password, passphrase: null, rdpPassword: password });
+      onSubmit({
+        password,
+        passphrase: null,
+        rdpPassword: password,
+        savePassword,
+      });
     } else {
       onSubmit({
         password: null,
         passphrase: passphrase || null,
         rdpPassword: rdpPassword || null,
+        savePassword,
       });
     }
   };
@@ -67,8 +77,15 @@ export const ConnectAuthModal: React.FC<ConnectAuthModalProps> = ({
           </button>
         </div>
 
+        {errorMessage && (
+          <div className="mb-3.5 flex items-start gap-2 rounded-xl border border-[#f38ba8]/30 bg-[#f38ba8]/10 px-3 py-2 text-xs text-[#f38ba8]">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="leading-relaxed">{errorMessage}</span>
+          </div>
+        )}
+
         {host.auth_mode === "password" ? (
-          <div className="mb-4">
+          <div className="mb-3.5">
             <label className="mb-1.5 block text-xs text-[#a6adc8]">
               계정 비밀번호 (SSH 및 내장 RDP 자동 로그인)
             </label>
@@ -83,7 +100,7 @@ export const ConnectAuthModal: React.FC<ConnectAuthModalProps> = ({
             />
           </div>
         ) : (
-          <div className="space-y-3 mb-4">
+          <div className="mb-3.5 space-y-3">
             <div>
               <label className="mb-1 block text-xs text-[#a6adc8]">
                 SSH 개인키 암호 (없으면 비워두세요)
@@ -111,6 +128,31 @@ export const ConnectAuthModal: React.FC<ConnectAuthModalProps> = ({
             </div>
           </div>
         )}
+
+        {/* Save Password Toggle */}
+        <label className="mb-4 flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-[#11111b]/70 px-3 py-2.5">
+          <div>
+            <div className="text-xs font-medium text-[#cdd6f4]">비밀번호 저장</div>
+            <div className="text-[11px] text-[#7f849c]">
+              다음 접속부터 팝업 없이 즉시 연결합니다
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={savePassword}
+            onClick={() => setSavePassword((v) => !v)}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+              savePassword ? "bg-[#cba6f7]" : "bg-[#45475a]"
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[#11111b] transition ${
+                savePassword ? "translate-x-4.5" : "translate-x-1"
+              }`}
+            />
+          </button>
+        </label>
 
         <div className="flex justify-end gap-2">
           <button

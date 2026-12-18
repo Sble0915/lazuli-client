@@ -709,44 +709,45 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
             )}
           </div>
         )}
-      </div>
 
-      {/* RDP Virtual Special Key Strip (Thumb-friendly for Android & Tablet) */}
-      {showKeyStrip && (
-        <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-t border-white/10 bg-[#11111b] px-2 py-1.5">
-          {[
-            { label: "한/영", onClick: () => tapScancode(0x72) },
-            { label: "Esc", onClick: () => tapScancode(0x01) },
-            { label: "Tab", onClick: () => tapScancode(0x0f) },
-            { label: "Ctrl", onClick: () => toggleModifier("ctrl"), active: ctrlHeld },
-            { label: "Alt", onClick: () => toggleModifier("alt"), active: altHeld },
-            { label: "Super", onClick: () => tapScancode(0x5b, true) },
-            { label: "↑", onClick: () => tapScancode(0x48, true) },
-            { label: "↓", onClick: () => tapScancode(0x50, true) },
-            { label: "←", onClick: () => tapScancode(0x4b, true) },
-            { label: "→", onClick: () => tapScancode(0x4d, true) },
-            { label: "Ctrl+C", onClick: () => sendCombo(0x1d, 0x2e) },
-            { label: "Ctrl+V", onClick: () => sendCombo(0x1d, 0x2f) },
-            { label: "Alt+F4", onClick: () => sendCombo(0x38, 0x3e) },
-          ].map((btn) => (
-            <button
-              key={btn.label}
-              type="button"
-              onPointerDown={(e) => {
-                e.preventDefault();
-                btn.onClick();
-              }}
-              className={`shrink-0 rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium active:scale-95 ${
-                btn.active
-                  ? "border-[#cba6f7] bg-[#cba6f7]/25 text-[#cba6f7]"
-                  : "border-white/10 bg-[#1e1e2e] text-[#cdd6f4]"
-              }`}
-            >
-              {btn.label}
-            </button>
-          ))}
-        </div>
-      )}
+        {/* RDP Virtual Special Key Strip (Floating overlay so toggling never resizes/disconnects RDP) */}
+        {showKeyStrip && (
+          <div className="absolute inset-x-0 bottom-0 z-20 flex items-center gap-1 overflow-x-auto border-t border-white/10 bg-[#11111b]/95 px-2 py-1.5 backdrop-blur-md">
+            {[
+              { label: "한/영", onClick: () => tapScancode(0x72) },
+              { label: "Esc", onClick: () => tapScancode(0x01) },
+              { label: "Tab", onClick: () => tapScancode(0x0f) },
+              { label: "Ctrl", onClick: () => toggleModifier("ctrl"), active: ctrlHeld },
+              { label: "Alt", onClick: () => toggleModifier("alt"), active: altHeld },
+              { label: "Super", onClick: () => tapScancode(0x5b, true) },
+              { label: "↑", onClick: () => tapScancode(0x48, true) },
+              { label: "↓", onClick: () => tapScancode(0x50, true) },
+              { label: "←", onClick: () => tapScancode(0x4b, true) },
+              { label: "→", onClick: () => tapScancode(0x4d, true) },
+              { label: "Ctrl+C", onClick: () => sendCombo(0x1d, 0x2e) },
+              { label: "Ctrl+V", onClick: () => sendCombo(0x1d, 0x2f) },
+              { label: "Alt+F4", onClick: () => sendCombo(0x38, 0x3e) },
+            ].map((btn) => (
+              <button
+                key={btn.label}
+                type="button"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  btn.onClick();
+                }}
+                className={`shrink-0 rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium active:scale-95 ${
+                  btn.active
+                    ? "border-[#cba6f7] bg-[#cba6f7]/25 text-[#cba6f7]"
+                    : "border-white/10 bg-[#1e1e2e] text-[#cdd6f4]"
+                }`}
+              >
+                {btn.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

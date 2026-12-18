@@ -121,6 +121,7 @@ trait AsyncReadWrite: AsyncRead + AsyncWrite {}
 impl<T> AsyncReadWrite for T where T: AsyncRead + AsyncWrite {}
 type UpgradedFramed = LocalTokioFramed<Box<dyn AsyncReadWrite + Unpin + Send>>;
 
+#[allow(dead_code)]
 enum LoopControl {
     ReconnectWithSize { width: u16, height: u16 },
     Terminated(String),
@@ -582,10 +583,8 @@ where
                         ) {
                             vec![ActiveStageOutput::ResponseFrame(res_frame?)]
                         } else {
-                            return Ok(LoopControl::ReconnectWithSize {
-                                width: adj_w,
-                                height: adj_h,
-                            });
+                            // Server does not support dynamic DisplayControl resize; keep the active session alive
+                            Vec::new()
                         }
                     }
                     other => {

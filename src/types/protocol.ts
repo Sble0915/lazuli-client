@@ -8,6 +8,10 @@ export interface HostProfile {
   auth_mode: "password" | "private_key";
   key_path?: string | null;
   key_data?: string | null;
+  save_password?: boolean;
+  saved_password?: string | null;
+  saved_passphrase?: string | null;
+  saved_rdp_password?: string | null;
 }
 
 export interface ConnectResponse {

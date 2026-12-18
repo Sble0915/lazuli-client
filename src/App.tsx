@@ -13,6 +13,7 @@ import {
   PlugZap,
   PanelLeft,
   Keyboard,
+  Lock,
 } from "lucide-react";
 import { HostModal } from "./components/HostModal";
 import { ConnectAuthModal } from "./components/ConnectAuthModal";
@@ -44,6 +45,7 @@ export function App() {
   const [showCliKeyBar, setShowCliKeyBar] = useState<boolean>(detectMobileViewport);
   const [modalHost, setModalHost] = useState<HostProfile | null | undefined>(undefined);
   const [authPromptHost, setAuthPromptHost] = useState<HostProfile | null>(null);
+  const [authPromptError, setAuthPromptError] = useState<string | null>(null);
   const [deleteConfirmHost, setDeleteConfirmHost] = useState<HostProfile | null>(null);
   const [connecting, setConnecting] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -81,14 +83,20 @@ export function App() {
     setHosts(updated);
   };
 
-  const handleConnectSubmit = async (creds: {
-    password: string | null;
-    passphrase: string | null;
-    rdpPassword: string | null;
-  }) => {
-    const host = authPromptHost;
-    if (!host) return;
+  const connectToHost = async (
+    host: HostProfile,
+    creds: {
+      password: string | null;
+      passphrase: string | null;
+      rdpPassword: string | null;
+      savePassword: boolean;
+    },
+    fromSaved: boolean
+  ) => {
     setConnecting(true);
+    if (fromSaved) {
+      showToast(`'${host.name}' 저장된 인증 정보로 자동 연결 중...`);
+    }
     try {
       const res = await invoke<ConnectResponse>("ssh_connect", {
         req: {
@@ -108,9 +116,40 @@ export function App() {
         },
       });
 
+      // Persist or clear saved credentials when connecting from the auth modal
+      let effectiveHost = host;
+      if (!fromSaved) {
+        const shouldSave = creds.savePassword;
+        const needsUpdate =
+          shouldSave ||
+          Boolean(host.save_password) ||
+          Boolean(host.saved_password) ||
+          Boolean(host.saved_passphrase) ||
+          Boolean(host.saved_rdp_password);
+        if (needsUpdate) {
+          const updatedProfile: HostProfile = {
+            ...host,
+            save_password: shouldSave,
+            saved_password:
+              shouldSave && host.auth_mode === "password" ? creds.password : null,
+            saved_passphrase:
+              shouldSave && host.auth_mode === "private_key" ? creds.passphrase : null,
+            saved_rdp_password:
+              shouldSave && host.auth_mode === "private_key" ? creds.rdpPassword : null,
+          };
+          const updatedHosts = await invoke<HostProfile[]>("hosts_save", {
+            profile: updatedProfile,
+          }).catch(() => null);
+          if (updatedHosts) {
+            setHosts(updatedHosts);
+            effectiveHost = updatedProfile;
+          }
+        }
+      }
+
       const newTab: SessionTab = {
         sessionId: res.session_id,
-        host,
+        host: effectiveHost,
         localRdpPort: res.local_rdp_port,
         remoteRdpPort: res.remote_rdp_port,
         hasRdpPassword: res.has_rdp_password,
@@ -123,13 +162,66 @@ export function App() {
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(res.session_id);
       setAuthPromptHost(null);
+      setAuthPromptError(null);
       if (isMobile) setSidebarOpen(false);
       showToast(`연결 완료 · 내장 RDP 터널(127.0.0.1:${res.local_rdp_port}) 준비됨`);
     } catch (err) {
-      showToast(`연결 실패: ${String(err)}`);
+      const errText = String(err);
+      if (fromSaved) {
+        // Saved credentials failed (e.g., password changed): re-open auth modal
+        setAuthPromptError(`저장된 비밀번호로 접속에 실패했습니다. 다시 입력해 주세요. (${errText})`);
+        setAuthPromptHost(host);
+      } else {
+        setAuthPromptError(errText);
+        showToast(`연결 실패: ${errText}`);
+      }
     } finally {
       setConnecting(false);
     }
+  };
+
+  const handleHostClick = (host: HostProfile) => {
+    if (connecting) return;
+    if (host.save_password) {
+      if (host.auth_mode === "password" && host.saved_password) {
+        connectToHost(
+          host,
+          {
+            password: host.saved_password,
+            passphrase: null,
+            rdpPassword: host.saved_password,
+            savePassword: true,
+          },
+          true
+        );
+        return;
+      }
+      if (host.auth_mode === "private_key") {
+        connectToHost(
+          host,
+          {
+            password: null,
+            passphrase: host.saved_passphrase ?? null,
+            rdpPassword: host.saved_rdp_password ?? null,
+            savePassword: true,
+          },
+          true
+        );
+        return;
+      }
+    }
+    setAuthPromptError(null);
+    setAuthPromptHost(host);
+  };
+
+  const handleConnectSubmit = async (creds: {
+    password: string | null;
+    passphrase: string | null;
+    rdpPassword: string | null;
+    savePassword: boolean;
+  }) => {
+    if (!authPromptHost) return;
+    await connectToHost(authPromptHost, creds, false);
   };
 
   const handleCloseTab = async (sessionId: string) => {
@@ -216,15 +308,6 @@ export function App() {
     }
   };
 
-  const handleOpenInRemoteGui = async (sessionId: string, remotePath: string) => {
-    const escaped = remotePath.replace(/'/g, "'\\''");
-    await invoke("ssh_write", {
-      sessionId,
-      data: `lazuli-app xdg-open '${escaped}'\r`,
-    }).catch(() => {});
-    showToast(`원격 GUI 앱 예약 전송: ${remotePath}`);
-  };
-
   const activeTab = tabs.find((t) => t.sessionId === activeTabId) ?? null;
 
   return (
@@ -285,13 +368,19 @@ export function App() {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <button
-                      onClick={() => setAuthPromptHost(h)}
+                      onClick={() => handleHostClick(h)}
                       className="flex min-w-0 flex-1 items-center gap-2 text-left"
                     >
                       <Server className="h-4 w-4 shrink-0 text-[#89b4fa]" />
                       <div className="min-w-0">
-                        <div className="truncate text-xs font-medium text-[#cdd6f4]">
-                          {h.name}
+                        <div className="flex items-center gap-1 text-xs font-medium text-[#cdd6f4]">
+                          <span className="truncate">{h.name}</span>
+                          {h.save_password && (
+                            <Lock
+                              className="h-2.5 w-2.5 shrink-0 text-[#a6e3a1]"
+                              aria-label="비밀번호 저장됨"
+                            />
+                          )}
                         </div>
                         <div className="truncate font-mono text-[10px] text-[#7f849c]">
                           {h.username}@{h.host}:{h.ssh_port}
@@ -543,12 +632,7 @@ export function App() {
                         isSplit ? "w-7/12" : "w-full"
                       }`}
                     >
-                      <SftpBrowser
-                        sessionId={tab.sessionId}
-                        onOpenInRemoteGui={(path) =>
-                          handleOpenInRemoteGui(tab.sessionId, path)
-                        }
-                      />
+                      <SftpBrowser sessionId={tab.sessionId} />
                     </div>
                   )}
                 </div>
@@ -576,7 +660,13 @@ export function App() {
         <ConnectAuthModal
           host={authPromptHost}
           connecting={connecting}
-          onCancel={() => !connecting && setAuthPromptHost(null)}
+          errorMessage={authPromptError}
+          onCancel={() => {
+            if (!connecting) {
+              setAuthPromptHost(null);
+              setAuthPromptError(null);
+            }
+          }}
           onSubmit={handleConnectSubmit}
         />
       )}
