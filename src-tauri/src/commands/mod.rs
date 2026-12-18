@@ -7,7 +7,7 @@ use lazuli_core::sftp_client::{
 };
 use lazuli_core::{
     EmbeddedRdpSession, LocalTunnel, RdpConnectConfig, RdpFileOptions, RdpFrameEvent,
-    RdpInputCommand, SftpEntry, SshAuth, SshConfig, SshEvent, SshSession,
+    RdpInputCommand, SftpEntry, SshAuth, SshConfig, SshEvent, SshJumpHop, SshSession,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -49,6 +49,18 @@ pub struct SftpListResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ConnectJumpHopRequest {
+    pub host: String,
+    pub ssh_port: u16,
+    pub username: String,
+    pub auth_mode: String,
+    pub password: Option<String>,
+    pub key_path: Option<String>,
+    pub key_data: Option<String>,
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ConnectRequest {
     pub host_id: String,
     pub host: String,
@@ -61,6 +73,8 @@ pub struct ConnectRequest {
     pub key_path: Option<String>,
     pub key_data: Option<String>,
     pub passphrase: Option<String>,
+    #[serde(default)]
+    pub jump_hosts: Vec<ConnectJumpHopRequest>,
     pub cols: u32,
     pub rows: u32,
 }
@@ -97,6 +111,13 @@ pub fn hosts_delete(app: AppHandle, host_id: String) -> Result<Vec<HostProfile>,
     let path = hosts_store_path(dir);
     let mut hosts = load_hosts(&path);
     hosts.retain(|h| h.id != host_id);
+    for h in &mut hosts {
+        if h.proxy_jump_mode == "saved_host" && h.jump_host_id.as_deref() == Some(host_id.as_str())
+        {
+            h.proxy_jump_mode = "none".to_string();
+            h.jump_host_id = None;
+        }
+    }
     save_hosts(&path, &hosts)?;
     Ok(hosts)
 }
@@ -125,11 +146,36 @@ pub async fn ssh_connect(
         }
     };
 
+    let jump_hosts: Vec<SshJumpHop> = req
+        .jump_hosts
+        .into_iter()
+        .map(|hop| {
+            let hop_auth = if hop.auth_mode == "private_key" {
+                SshAuth::PrivateKey {
+                    key_path: hop.key_path,
+                    key_data: hop.key_data,
+                    passphrase: hop.passphrase,
+                }
+            } else {
+                SshAuth::Password {
+                    password: hop.password.unwrap_or_default(),
+                }
+            };
+            SshJumpHop {
+                host: hop.host,
+                port: if hop.ssh_port == 0 { 22 } else { hop.ssh_port },
+                username: hop.username,
+                auth: hop_auth,
+            }
+        })
+        .collect();
+
     let cfg = SshConfig {
         host: req.host,
         port: req.ssh_port,
         username: req.username.clone(),
         auth,
+        jump_hosts,
         cols: req.cols.max(30),
         rows: req.rows.max(10),
     };

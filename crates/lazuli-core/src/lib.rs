@@ -10,4 +10,4 @@ pub use port_forward::LocalTunnel;
 pub use rdp_client::{EmbeddedRdpSession, RdpConnectConfig, RdpFrameEvent, RdpInputCommand};
 pub use rdp_file::{generate_rdp_file, RdpFileOptions};
 pub use sftp_client::{SftpEntry, SftpTransferProgress};
-pub use ssh_client::{SshAuth, SshConfig, SshEvent, SshSession};
+pub use ssh_client::{SshAuth, SshConfig, SshEvent, SshJumpHop, SshSession};

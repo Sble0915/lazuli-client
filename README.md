@@ -5,12 +5,13 @@ Windows / macOS 데스크톱과 **Android (.apk)** 를 모두 지원합니다.
 
 ## 주요 기능 (Phase 1 + Phase 2)
 
-* **내장 SSH 터미널 (`xterm.js` + `russh`)**: 비밀번호 및 SSH 개인키(파일 경로 / Android용 PEM 직접 붙여넣기) 인증, PTY 리사이즈, Keepalive, 모바일 보조 키 바(`Esc`, `Tab`, `Ctrl`, `Alt`, 방향키) 지원
+* **내장 SSH 터미널 (`xterm.js` + `russh`)**: 비밀번호(자동 저장 및 실패 시 재입력 팝업 지원) 및 SSH 개인키(파일 경로 / Android용 PEM 직접 붙여넣기) 인증, PTY 리사이즈, Keepalive, 모바일 보조 키 바(`Esc`, `Tab`, `Ctrl`, `Alt`, 방향키) 지원
+* **네이티브 `ProxyJump` (경유 서버) 지원**: 배스천/점프 서버를 **저장된 서버 목록 선택(다중 홉 지원)** 또는 **직접 입력** 중 원하는 방식으로 설정해 내부 망 서버의 SSH·SFTP·RDP를 모두 경유 접속
 * **인앱 내장 RDP 뷰어 (`IronRDP` + HTML5 Canvas)**: 별도 외부 RDP 앱 없이 앱 내부 `RDP` 탭에서 `xrdp` 화면을 직접 렌더링 (데스크톱에서는 외부 `mstsc`/Windows App 실행 옵션도 유지)
   * 동적 해상도 조절 (`DisplayControl`), 터치 제스처(탭 클릭, 롱프레스/토글 우클릭, 2손가락 스크롤, 핀치 줌), 모바일 소프트 키보드 및 한글 IME 유니코드 입력 지원
 * **자동 백그라운드 RDP 터널링**: SSH 연결 시 `127.0.0.1:<임시포트> → 원격 127.0.0.1:3389` 터널 자동 생성
 * **`lazuli-app` 자동 감지 (OSC 777)**: CLI에서 `lazuli-app <명령어>` 실행 시 시그널을 즉시 감지해 **CLI 세션을 유지한 채** `RDP` 탭으로 자동 전환
-* **SFTP 파일 탐색기 (`russh-sftp`)**: 기존 SSH 연결을 재사용해 디렉터리 탐색, 업로드/다운로드(진행률 표시), 폴더 생성/삭제(인앱 확인 모달) 및 원격 GUI(`lazuli-app xdg-open`) 바로 열기 지원
+* **SFTP 파일 탐색기 (`russh-sftp`)**: 기존 SSH 연결을 재사용해 디렉터리 탐색, 업로드/다운로드(진행률 표시), 데스크톱(Windows/macOS) 파일 드래그&드랍 업로드, 폴더 생성/삭제(인앱 확인 모달) 지원
 * **반응형 멀티탭 & 분할 뷰**: 모바일에서는 드로어 사이드바 + 비파괴적 `CLI` / `RDP` / `SFTP` 탭 전환, 데스크톱에서는 좌우 분할 뷰(CLI + RDP / CLI + SFTP) 지원
 
 ## 로컬 개발 및 빌드

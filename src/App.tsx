@@ -14,12 +14,19 @@ import {
   PanelLeft,
   Keyboard,
   Lock,
+  Route,
 } from "lucide-react";
 import { HostModal } from "./components/HostModal";
-import { ConnectAuthModal } from "./components/ConnectAuthModal";
+import { ConnectAuthModal, type JumpHopCredInput } from "./components/ConnectAuthModal";
 import { TerminalView } from "./components/TerminalView";
 import { SftpBrowser } from "./components/SftpBrowser";
 import { RdpCanvasView } from "./components/RdpCanvasView";
+import {
+  canAutoConnectWithSavedCreds,
+  formatJumpSummary,
+  resolveJumpChain,
+  type ResolvedJumpHop,
+} from "./utils/proxyJump";
 import type {
   ConnectResponse,
   HostProfile,
@@ -45,6 +52,7 @@ export function App() {
   const [showCliKeyBar, setShowCliKeyBar] = useState<boolean>(detectMobileViewport);
   const [modalHost, setModalHost] = useState<HostProfile | null | undefined>(undefined);
   const [authPromptHost, setAuthPromptHost] = useState<HostProfile | null>(null);
+  const [authPromptHops, setAuthPromptHops] = useState<ResolvedJumpHop[]>([]);
   const [authPromptError, setAuthPromptError] = useState<string | null>(null);
   const [deleteConfirmHost, setDeleteConfirmHost] = useState<HostProfile | null>(null);
   const [connecting, setConnecting] = useState<boolean>(false);
@@ -85,10 +93,12 @@ export function App() {
 
   const connectToHost = async (
     host: HostProfile,
+    hops: ResolvedJumpHop[],
     creds: {
       password: string | null;
       passphrase: string | null;
       rdpPassword: string | null;
+      jumpCreds: Record<string, JumpHopCredInput>;
       savePassword: boolean;
     },
     fromSaved: boolean
@@ -98,6 +108,22 @@ export function App() {
       showToast(`'${host.name}' 저장된 인증 정보로 자동 연결 중...`);
     }
     try {
+      const jumpHostsPayload = hops.map((hop) => {
+        const hopCred = creds.jumpCreds[hop.key];
+        return {
+          host: hop.host,
+          ssh_port: hop.ssh_port,
+          username: hop.username,
+          auth_mode: hop.auth_mode,
+          password:
+            hop.auth_mode === "password" ? (hopCred?.password ?? null) : null,
+          key_path: hop.auth_mode === "private_key" ? (hop.key_path ?? null) : null,
+          key_data: hop.auth_mode === "private_key" ? (hop.key_data ?? null) : null,
+          passphrase:
+            hop.auth_mode === "private_key" ? (hopCred?.passphrase ?? null) : null,
+        };
+      });
+
       const res = await invoke<ConnectResponse>("ssh_connect", {
         req: {
           host_id: host.id,
@@ -111,6 +137,7 @@ export function App() {
           key_path: host.key_path ?? null,
           key_data: host.key_data ?? null,
           passphrase: creds.passphrase,
+          jump_hosts: jumpHostsPayload,
           cols: isMobile ? 56 : 120,
           rows: isMobile ? 24 : 34,
         },
@@ -120,13 +147,85 @@ export function App() {
       let effectiveHost = host;
       if (!fromSaved) {
         const shouldSave = creds.savePassword;
-        const needsUpdate =
+        let latestHosts: HostProfile[] | null = null;
+
+        // 1. Update saved credentials on any saved_host hops sequentially
+        const seenJumpIds = new Set<string>();
+        for (const hop of hops) {
+          if (hop.kind !== "saved_host" || !hop.hostId || seenJumpIds.has(hop.hostId)) {
+            continue;
+          }
+          seenJumpIds.add(hop.hostId);
+          const hopHost = hosts.find((h) => h.id === hop.hostId);
+          if (!hopHost) continue;
+
+          const hopCred = creds.jumpCreds[hop.key];
+          if (!hopCred) continue;
+
+          const nextPw =
+            hopHost.auth_mode === "password" ? hopCred.password : hopHost.saved_password ?? null;
+          const nextPass =
+            hopHost.auth_mode === "private_key"
+              ? hopCred.passphrase
+              : hopHost.saved_passphrase ?? null;
+
+          const credChanged =
+            (hopHost.auth_mode === "password" &&
+              nextPw !== (hopHost.saved_password ?? null)) ||
+            (hopHost.auth_mode === "private_key" &&
+              nextPass !== (hopHost.saved_passphrase ?? null));
+
+          // Save if user checked Save Password OR if jump host already had saved credentials that changed
+          if (shouldSave || (hopHost.save_password && credChanged)) {
+            const updatedJumpHost: HostProfile = {
+              ...hopHost,
+              save_password: true,
+              saved_password:
+                hopHost.auth_mode === "password" ? nextPw : null,
+              saved_passphrase:
+                hopHost.auth_mode === "private_key" ? nextPass : null,
+            };
+            const savedList = await invoke<HostProfile[]>("hosts_save", {
+              profile: updatedJumpHost,
+            }).catch(() => null);
+            if (savedList) {
+              latestHosts = savedList;
+            }
+          }
+        }
+
+        // 2. Persist or clear credentials on target host (including inline jump if configured)
+        const inlineCred =
+          host.proxy_jump_mode === "inline" && host.inline_jump
+            ? creds.jumpCreds[`inline:${host.id}`]
+            : undefined;
+        const needsTargetUpdate =
           shouldSave ||
           Boolean(host.save_password) ||
           Boolean(host.saved_password) ||
           Boolean(host.saved_passphrase) ||
-          Boolean(host.saved_rdp_password);
-        if (needsUpdate) {
+          Boolean(host.saved_rdp_password) ||
+          Boolean(host.inline_jump?.save_password) ||
+          Boolean(host.inline_jump?.saved_password) ||
+          Boolean(host.inline_jump?.saved_passphrase);
+
+        if (needsTargetUpdate) {
+          const updatedInline =
+            host.proxy_jump_mode === "inline" && host.inline_jump
+              ? {
+                  ...host.inline_jump,
+                  save_password: shouldSave,
+                  saved_password:
+                    shouldSave && host.inline_jump.auth_mode === "password"
+                      ? inlineCred?.password ?? null
+                      : null,
+                  saved_passphrase:
+                    shouldSave && host.inline_jump.auth_mode === "private_key"
+                      ? inlineCred?.passphrase ?? null
+                      : null,
+                }
+              : host.inline_jump ?? null;
+
           const updatedProfile: HostProfile = {
             ...host,
             save_password: shouldSave,
@@ -136,14 +235,19 @@ export function App() {
               shouldSave && host.auth_mode === "private_key" ? creds.passphrase : null,
             saved_rdp_password:
               shouldSave && host.auth_mode === "private_key" ? creds.rdpPassword : null,
+            inline_jump: updatedInline,
           };
-          const updatedHosts = await invoke<HostProfile[]>("hosts_save", {
+          const savedList = await invoke<HostProfile[]>("hosts_save", {
             profile: updatedProfile,
           }).catch(() => null);
-          if (updatedHosts) {
-            setHosts(updatedHosts);
+          if (savedList) {
+            latestHosts = savedList;
             effectiveHost = updatedProfile;
           }
+        }
+
+        if (latestHosts) {
+          setHosts(latestHosts);
         }
       }
 
@@ -162,14 +266,25 @@ export function App() {
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(res.session_id);
       setAuthPromptHost(null);
+      setAuthPromptHops([]);
       setAuthPromptError(null);
       if (isMobile) setSidebarOpen(false);
-      showToast(`연결 완료 · 내장 RDP 터널(127.0.0.1:${res.local_rdp_port}) 준비됨`);
+      if (hops.length > 0) {
+        const routeSummary = hops.map((h) => h.label).join(" → ");
+        showToast(
+          `연결 완료 (ProxyJump: ${routeSummary}) · 내장 RDP 터널(127.0.0.1:${res.local_rdp_port}) 준비됨`
+        );
+      } else {
+        showToast(`연결 완료 · 내장 RDP 터널(127.0.0.1:${res.local_rdp_port}) 준비됨`);
+      }
     } catch (err) {
       const errText = String(err);
       if (fromSaved) {
         // Saved credentials failed (e.g., password changed): re-open auth modal
-        setAuthPromptError(`저장된 비밀번호로 접속에 실패했습니다. 다시 입력해 주세요. (${errText})`);
+        setAuthPromptError(
+          `저장된 비밀번호로 접속에 실패했습니다. 다시 입력해 주세요. (${errText})`
+        );
+        setAuthPromptHops(hops);
         setAuthPromptHost(host);
       } else {
         setAuthPromptError(errText);
@@ -182,14 +297,32 @@ export function App() {
 
   const handleHostClick = (host: HostProfile) => {
     if (connecting) return;
-    if (host.save_password) {
+    const resolved = resolveJumpChain(host, hosts);
+    if (!resolved.ok) {
+      showToast(resolved.error);
+      return;
+    }
+
+    if (canAutoConnectWithSavedCreds(host, resolved.hops)) {
+      const jumpCreds: Record<string, JumpHopCredInput> = {};
+      for (const hop of resolved.hops) {
+        jumpCreds[hop.key] = {
+          key: hop.key,
+          password: hop.auth_mode === "password" ? hop.saved_password ?? null : null,
+          passphrase:
+            hop.auth_mode === "private_key" ? hop.saved_passphrase ?? null : null,
+        };
+      }
+
       if (host.auth_mode === "password" && host.saved_password) {
         connectToHost(
           host,
+          resolved.hops,
           {
             password: host.saved_password,
             passphrase: null,
             rdpPassword: host.saved_password,
+            jumpCreds,
             savePassword: true,
           },
           true
@@ -199,10 +332,12 @@ export function App() {
       if (host.auth_mode === "private_key") {
         connectToHost(
           host,
+          resolved.hops,
           {
             password: null,
             passphrase: host.saved_passphrase ?? null,
             rdpPassword: host.saved_rdp_password ?? null,
+            jumpCreds,
             savePassword: true,
           },
           true
@@ -210,7 +345,9 @@ export function App() {
         return;
       }
     }
+
     setAuthPromptError(null);
+    setAuthPromptHops(resolved.hops);
     setAuthPromptHost(host);
   };
 
@@ -218,10 +355,11 @@ export function App() {
     password: string | null;
     passphrase: string | null;
     rdpPassword: string | null;
+    jumpCreds: Record<string, JumpHopCredInput>;
     savePassword: boolean;
   }) => {
     if (!authPromptHost) return;
-    await connectToHost(authPromptHost, creds, false);
+    await connectToHost(authPromptHost, authPromptHops, creds, false);
   };
 
   const handleCloseTab = async (sessionId: string) => {
@@ -361,7 +499,9 @@ export function App() {
                 우측 상단 <strong>+</strong> 버튼으로 추가하세요.
               </div>
             ) : (
-              hosts.map((h) => (
+              hosts.map((h) => {
+                const jumpSummary = formatJumpSummary(h, hosts);
+                return (
                 <div
                   key={h.id}
                   className="group rounded-xl border border-white/5 bg-[#1e1e2e]/80 p-2.5 transition hover:border-[#cba6f7]/40"
@@ -385,6 +525,12 @@ export function App() {
                         <div className="truncate font-mono text-[10px] text-[#7f849c]">
                           {h.username}@{h.host}:{h.ssh_port}
                         </div>
+                        {jumpSummary && (
+                          <div className="mt-0.5 flex items-center gap-1 truncate text-[10px] text-[#89b4fa]">
+                            <Route className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">via {jumpSummary}</span>
+                          </div>
+                        )}
                       </div>
                     </button>
                     <div
@@ -411,7 +557,8 @@ export function App() {
                     </div>
                   </div>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         </aside>
@@ -651,6 +798,7 @@ export function App() {
       {modalHost !== undefined && (
         <HostModal
           initial={modalHost}
+          allHosts={hosts}
           onClose={() => setModalHost(undefined)}
           onSave={handleSaveHost}
         />
@@ -659,11 +807,13 @@ export function App() {
       {authPromptHost && (
         <ConnectAuthModal
           host={authPromptHost}
+          jumpHops={authPromptHops}
           connecting={connecting}
           errorMessage={authPromptError}
           onCancel={() => {
             if (!connecting) {
               setAuthPromptHost(null);
+              setAuthPromptHops([]);
               setAuthPromptError(null);
             }
           }}

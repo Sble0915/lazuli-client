@@ -1,3 +1,17 @@
+export type ProxyJumpMode = "none" | "saved_host" | "inline";
+
+export interface InlineJumpConfig {
+  host: string;
+  ssh_port: number;
+  username: string;
+  auth_mode: "password" | "private_key";
+  key_path?: string | null;
+  key_data?: string | null;
+  save_password?: boolean;
+  saved_password?: string | null;
+  saved_passphrase?: string | null;
+}
+
 export interface HostProfile {
   id: string;
   name: string;
@@ -12,6 +26,9 @@ export interface HostProfile {
   saved_password?: string | null;
   saved_passphrase?: string | null;
   saved_rdp_password?: string | null;
+  proxy_jump_mode?: ProxyJumpMode;
+  jump_host_id?: string | null;
+  inline_jump?: InlineJumpConfig | null;
 }
 
 export interface ConnectResponse {

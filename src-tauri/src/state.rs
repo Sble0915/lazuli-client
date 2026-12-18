@@ -6,6 +6,28 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InlineJumpConfig {
+    pub host: String,
+    pub ssh_port: u16,
+    pub username: String,
+    pub auth_mode: String, // "password" | "private_key"
+    #[serde(default)]
+    pub key_path: Option<String>,
+    #[serde(default)]
+    pub key_data: Option<String>,
+    #[serde(default)]
+    pub save_password: bool,
+    #[serde(default)]
+    pub saved_password: Option<String>,
+    #[serde(default)]
+    pub saved_passphrase: Option<String>,
+}
+
+fn default_proxy_jump_mode() -> String {
+    "none".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostProfile {
     pub id: String,
     pub name: String,
@@ -26,6 +48,12 @@ pub struct HostProfile {
     pub saved_passphrase: Option<String>,
     #[serde(default)]
     pub saved_rdp_password: Option<String>,
+    #[serde(default = "default_proxy_jump_mode")]
+    pub proxy_jump_mode: String, // "none" | "saved_host" | "inline"
+    #[serde(default)]
+    pub jump_host_id: Option<String>,
+    #[serde(default)]
+    pub inline_jump: Option<InlineJumpConfig>,
 }
 
 pub struct ActiveSession {
