@@ -150,6 +150,26 @@ jobs:
           targets: aarch64-linux-android
       - name: Install frontend dependencies
         run: npm ci
+      - name: Configure Android release signing keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/lazuli-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+            echo "LAZULI_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "LAZULI_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "LAZULI_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "LAZULI_KEY_PASSWORD=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "Configured fixed Android release keystore."
+          else
+            echo "ANDROID_KEYSTORE_BASE64 secret not set; falling back to ephemeral debug signing."
+          fi
       - name: Build Android APK (arm64-v8a)
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
@@ -166,6 +186,10 @@ jobs:
           cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk dist-release/lazuli-client-android-arm64.apk
           ls -lh dist-release/
           gh release upload "$TAG" dist-release/lazuli-client-android-arm64.apk --repo "$TARGET_REPO" --clobber
+      - name: Cleanup Android release keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/lazuli-release.jks"
 
   build-desktop:
     needs: prepare-release
@@ -289,11 +313,14 @@ jobs:
 
           platforms = {}
           win = pick([lambda n: n.endswith("-setup.exe"), lambda n: n.endswith(".msi"), lambda n: n == "lazuli-client.exe"])
+          win_portable = pick([lambda n: n == "lazuli-client.exe", lambda n: n.endswith(".exe") and not n.endswith("-setup.exe")])
           mac = pick([lambda n: "aarch64" in n and n.endswith(".dmg"), lambda n: n.endswith(".dmg")])
           android = pick([lambda n: n.endswith(".apk")])
 
           if win:
               platforms["windows-x86_64"] = make_entry(win)
+          if win_portable:
+              platforms["windows-x86_64-portable"] = make_entry(win_portable)
           if mac:
               platforms["macos-aarch64"] = make_entry(mac)
           if android:

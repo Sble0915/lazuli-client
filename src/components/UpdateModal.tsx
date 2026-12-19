@@ -62,23 +62,28 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     };
   }, []);
 
-  const isWindows = info.platform_key.startsWith("windows-");
+  const isWindowsPortable = info.platform_key === "windows-x86_64-portable";
+  const isWindowsInstaller = info.platform_key === "windows-x86_64";
   const isMac = info.platform_key.startsWith("macos-");
   const isAndroid = info.platform_key.startsWith("android-");
   const pubDate = formatDate(info.published_at);
 
-  const primaryLabel = isWindows
+  const primaryLabel = isWindowsPortable
+    ? "지금 업데이트 (포터블 교체)"
+    : isWindowsInstaller
     ? "지금 업데이트"
     : isMac
-    ? "DMG 다운로드 및 열기"
+    ? "자동 업데이트 설치"
     : isAndroid
     ? "APK 다운로드"
     : "다운로드 페이지 열기";
 
-  const platformHint = isWindows
+  const platformHint = isWindowsPortable
+    ? "최신 lazuli-client.exe를 내려받아 SHA-256 무결성 검증 후 현재 실행 파일을 자동 교체하고 재실행합니다."
+    : isWindowsInstaller
     ? "설치 파일을 내려받아 SHA-256 무결성 검증 후 설치 프로그램을 자동 실행합니다."
     : isMac
-    ? "DMG를 내려받아 격리 속성(quarantine) 제거 후 자동으로 마운트합니다. 마운트된 창에서 Lazuli Client.app을 응용 프로그램 폴더로 덮어쓰기해 주세요."
+    ? "DMG를 내려받아 SHA-256 검증 후 앱을 자동 교체하고 xattr 격리 해제 및 재실행까지 진행합니다. (권한 부족 시 DMG를 열어 수동 복사를 안내합니다.)"
     : isAndroid
     ? "브라우저에서 최신 APK를 다운로드한 뒤 설치해 주세요."
     : "릴리즈 페이지에서 사용 환경에 맞는 파일을 내려받으세요.";
@@ -109,7 +114,17 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         expectedSha256: info.sha256 ?? null,
       });
 
-      if (result === "INSTALLER_LAUNCHED") {
+      if (result === "PORTABLE_UPDATING") {
+        setDoneMessage(
+          "새 포터블 실행 파일로 교체하고 자동으로 재실행합니다. 잠시 후 앱이 종료됩니다."
+        );
+        onNotify("포터블 자동 교체 및 재실행을 시작했습니다.");
+      } else if (result === "MACOS_AUTO_UPDATING") {
+        setDoneMessage(
+          "앱 교체 및 격리 속성 해제(xattr) 후 자동으로 재실행합니다. 잠시 후 앱이 종료됩니다."
+        );
+        onNotify("macOS 자동 업데이트 설치를 시작했습니다.");
+      } else if (result === "INSTALLER_LAUNCHED") {
         setDoneMessage("설치 프로그램을 실행했습니다. 잠시 후 앱이 종료됩니다.");
         onNotify("설치 프로그램을 실행했습니다. 안내에 따라 업데이트를 완료해 주세요.");
       } else if (result.startsWith("DMG_OPENED:")) {

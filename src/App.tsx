@@ -87,7 +87,7 @@ export function App() {
   const [deleteConfirmHost, setDeleteConfirmHost] = useState<HostProfile | null>(null);
   const [pendingConnects, setPendingConnects] = useState<PendingConnect[]>([]);
   const [modalAttemptId, setModalAttemptId] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState<string>("0.3.0");
+  const [appVersion, setAppVersion] = useState<string>("0.3.1");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [showUpdateModal, setShowUpdateModal] = useState<boolean>(false);

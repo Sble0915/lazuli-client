@@ -100,17 +100,56 @@ pub struct UpdateInfo {
     pub can_auto_install: bool,
 }
 
+#[cfg(target_os = "windows")]
+pub fn is_windows_portable_install() -> bool {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(exe_dir) = exe_path.parent() else {
+        return false;
+    };
+    if exe_dir.join("uninstall.exe").exists() {
+        return false;
+    }
+    let exe_dir_lower = exe_dir.to_string_lossy().to_ascii_lowercase();
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Ok(pf) = std::env::var(env_key) {
+            let pf_lower = pf.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            if !pf_lower.is_empty() && exe_dir_lower.starts_with(&pf_lower) {
+                return false;
+            }
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let default_nsis = PathBuf::from(local_app_data)
+            .join("Lazuli Client")
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if exe_dir_lower.starts_with(&default_nsis) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_windows_portable_install() -> bool {
+    false
+}
+
 pub fn current_platform_key() -> &'static str {
-    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        "windows-x86_64"
+    if cfg!(target_os = "windows") {
+        if is_windows_portable_install() {
+            "windows-x86_64-portable"
+        } else {
+            "windows-x86_64"
+        }
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "macos-aarch64"
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         "macos-x86_64"
     } else if cfg!(target_os = "android") {
         "android-arm64"
-    } else if cfg!(target_os = "windows") {
-        "windows-x86_64"
     } else if cfg!(target_os = "macos") {
         "macos-aarch64"
     } else {
@@ -162,6 +201,9 @@ fn select_manifest_asset<'a>(
 ) -> Option<&'a ReleaseAssetInfo> {
     if let Some(asset) = platforms.get(platform_key) {
         return Some(asset);
+    }
+    if platform_key == "windows-x86_64-portable" {
+        return platforms.get("windows-x86_64");
     }
     if platform_key == "macos-x86_64" {
         return platforms.get("macos-aarch64");
@@ -216,7 +258,12 @@ fn pick_github_asset<'a>(
             .find(|a| pred(&a.name.to_ascii_lowercase()))
     };
 
-    if platform_key.starts_with("windows-") {
+    if platform_key == "windows-x86_64-portable" {
+        find_matching(&|n| n == "lazuli-client.exe")
+            .or_else(|| find_matching(&|n| n.ends_with(".exe") && !n.ends_with("-setup.exe")))
+            .or_else(|| find_matching(&|n| n.ends_with("-setup.exe")))
+            .or_else(|| find_matching(&|n| n.ends_with(".msi")))
+    } else if platform_key.starts_with("windows-") {
         find_matching(&|n| n.ends_with("-setup.exe"))
             .or_else(|| find_matching(&|n| n.ends_with(".msi")))
             .or_else(|| find_matching(&|n| n.ends_with(".exe")))
@@ -531,5 +578,66 @@ mod tests {
         assert!(validate_release_url("https://release-assets.githubusercontent.com/some/file.dmg").is_ok());
         assert!(validate_release_url("http://github.com/Sble0915/lazuli-client-releases/releases/latest").is_err());
         assert!(validate_release_url("https://evil.example.com/payload.exe").is_err());
+    }
+
+    #[test]
+    fn portable_windows_selects_portable_asset_with_fallback() {
+        let with_portable = r#"{
+            "version": "0.4.0",
+            "platforms": {
+                "windows-x86_64": {
+                    "name": "Lazuli.Client_0.4.0_x64-setup.exe",
+                    "url": "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.4.0/Lazuli.Client_0.4.0_x64-setup.exe",
+                    "sha256": "setup-hash"
+                },
+                "windows-x86_64-portable": {
+                    "name": "lazuli-client.exe",
+                    "url": "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.4.0/lazuli-client.exe",
+                    "sha256": "portable-hash"
+                }
+            }
+        }"#;
+        let m1: ReleaseManifest = serde_json::from_str(with_portable).unwrap();
+        let p1 = info_from_manifest("0.3.1", &m1, "windows-x86_64-portable").unwrap();
+        assert_eq!(p1.asset_name.as_deref(), Some("lazuli-client.exe"));
+        assert_eq!(p1.sha256.as_deref(), Some("portable-hash"));
+        assert!(can_auto_install_for_platform("windows-x86_64-portable"));
+
+        let without_portable = r#"{
+            "version": "0.4.0",
+            "platforms": {
+                "windows-x86_64": {
+                    "name": "Lazuli.Client_0.4.0_x64-setup.exe",
+                    "url": "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.4.0/Lazuli.Client_0.4.0_x64-setup.exe"
+                }
+            }
+        }"#;
+        let m2: ReleaseManifest = serde_json::from_str(without_portable).unwrap();
+        let p2 = info_from_manifest("0.3.1", &m2, "windows-x86_64-portable").unwrap();
+        assert_eq!(p2.asset_name.as_deref(), Some("Lazuli.Client_0.4.0_x64-setup.exe"));
+
+        let rel = GithubReleaseResponse {
+            tag_name: "v0.5.0".to_string(),
+            name: None,
+            body: None,
+            html_url: None,
+            published_at: None,
+            assets: vec![
+                GithubReleaseAsset {
+                    name: "Lazuli.Client_0.5.0_x64-setup.exe".to_string(),
+                    browser_download_url: "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.5.0/Lazuli.Client_0.5.0_x64-setup.exe".to_string(),
+                    size: None,
+                },
+                GithubReleaseAsset {
+                    name: "lazuli-client.exe".to_string(),
+                    browser_download_url: "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.5.0/lazuli-client.exe".to_string(),
+                    size: None,
+                },
+            ],
+        };
+        let win_inst = info_from_github_release("0.3.1", &rel, "windows-x86_64").unwrap();
+        assert_eq!(win_inst.asset_name.as_deref(), Some("Lazuli.Client_0.5.0_x64-setup.exe"));
+        let win_port = info_from_github_release("0.3.1", &rel, "windows-x86_64-portable").unwrap();
+        assert_eq!(win_port.asset_name.as_deref(), Some("lazuli-client.exe"));
     }
 }

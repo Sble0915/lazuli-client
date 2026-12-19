@@ -1,6 +1,6 @@
 [package]
 name = "lazuli-client"
-version = "0.3.0"
+version = "0.3.1"
 description = "All-in-one SSH + SFTP + RDP Client for Lazuli"
 authors = ["Lazuli"]
 edition = "2021"

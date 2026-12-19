@@ -7,6 +7,8 @@ use lazuli_core::sftp_client::{
 };
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use lazuli_core::updater::download_update_file;
+#[cfg(target_os = "windows")]
+use lazuli_core::updater::is_windows_portable_install;
 use lazuli_core::updater::{check_for_update, validate_release_url};
 use lazuli_core::{
     EmbeddedRdpSession, LocalTunnel, RdpConnectConfig, RdpFileOptions, RdpFrameEvent,
@@ -695,6 +697,40 @@ pub fn app_open_url(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".lazuli-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_app_bundle() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    for ancestor in exe.ancestors() {
+        if ancestor
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("app"))
+            .unwrap_or(false)
+            && ancestor.is_dir()
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
 #[tauri::command]
 pub async fn app_download_and_install_update(
     app: AppHandle,
@@ -713,9 +749,11 @@ pub async fn app_download_and_install_update(
 
     #[cfg(target_os = "windows")]
     {
-        let dest = std::env::temp_dir()
-            .join("lazuli-client-updates")
-            .join(&safe_name);
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let update_dir = std::env::temp_dir().join("lazuli-client-updates");
+        let dest = update_dir.join(&safe_name);
         let app_for_progress = app.clone();
         let mut last_percent: Option<u8> = None;
         let mut last_bytes: u64 = 0;
@@ -749,11 +787,91 @@ pub async fn app_download_and_install_update(
         .await
         .map_err(|e| format!("{:#}", e))?;
 
+        let lower_name = saved_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
         let is_msi = saved_path
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.eq_ignore_ascii_case("msi"))
             .unwrap_or(false);
+        let is_setup = lower_name.ends_with("-setup.exe");
+
+        if is_windows_portable_install() && !is_msi && !is_setup {
+            let current_exe = std::env::current_exe()
+                .map_err(|e| format!("Failed to resolve current executable: {}", e))?;
+            if !current_exe.parent().map(is_dir_writable).unwrap_or(false) {
+                return Err(
+                    "현재 폴더에 쓰기 권한이 없어 자동 교체할 수 없습니다. 릴리즈 페이지에서 수동으로 교체해 주세요."
+                        .to_string(),
+                );
+            }
+
+            let script_path = update_dir.join("apply-portable-update.ps1");
+            let script = r#"param(
+  [int]$TargetPid,
+  [string]$SourcePath,
+  [string]$DestPath
+)
+$ErrorActionPreference = "Stop"
+for ($i = 0; $i -lt 80; $i++) {
+  if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 250
+}
+$backupPath = "$DestPath.bak"
+$copied = $false
+for ($i = 0; $i -lt 20; $i++) {
+  try {
+    if (Test-Path -LiteralPath $backupPath) { Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $DestPath) { Move-Item -LiteralPath $DestPath -Destination $backupPath -Force }
+    Move-Item -LiteralPath $SourcePath -Destination $DestPath -Force
+    $copied = $true
+    break
+  } catch {
+    Start-Sleep -Milliseconds 300
+  }
+}
+if ($copied) {
+  Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+  Start-Process -FilePath $DestPath
+} elseif (Test-Path -LiteralPath $backupPath) {
+  Move-Item -LiteralPath $backupPath -Destination $DestPath -Force -ErrorAction SilentlyContinue
+}
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"#;
+            std::fs::write(&script_path, script)
+                .map_err(|e| format!("Failed to write portable updater script: {}", e))?;
+
+            std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                ])
+                .arg(&script_path)
+                .arg("-TargetPid")
+                .arg(std::process::id().to_string())
+                .arg("-SourcePath")
+                .arg(&saved_path)
+                .arg("-DestPath")
+                .arg(&current_exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("Failed to start portable updater script: {}", e))?;
+
+            let app_clone = app.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                app_clone.exit(0);
+            });
+
+            return Ok("PORTABLE_UPDATING".to_string());
+        }
 
         if is_msi {
             std::process::Command::new("msiexec")
@@ -778,10 +896,17 @@ pub async fn app_download_and_install_update(
 
     #[cfg(target_os = "macos")]
     {
-        let base_dir = app
-            .path()
-            .download_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("lazuli-client-updates"));
+        use std::os::unix::fs::PermissionsExt;
+
+        let auto_app_dest = find_macos_app_bundle()
+            .filter(|app_path| app_path.parent().map(is_dir_writable).unwrap_or(false));
+        let base_dir = if auto_app_dest.is_some() {
+            std::env::temp_dir().join("lazuli-client-updates")
+        } else {
+            app.path()
+                .download_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("lazuli-client-updates"))
+        };
         let dest = base_dir.join(&safe_name);
         let app_for_progress = app.clone();
         let mut last_percent: Option<u8> = None;
@@ -820,6 +945,101 @@ pub async fn app_download_and_install_update(
             .args(["-cr"])
             .arg(&saved_path)
             .status();
+
+        if let Some(app_dest) = auto_app_dest {
+            let script_path = base_dir.join("apply-macos-update.sh");
+            let script = r#"#!/bin/sh
+set -u
+TARGET_PID="$1"
+DMG_PATH="$2"
+APP_DEST="$3"
+SCRIPT_PATH="$0"
+MOUNT_DIR="$(mktemp -d /tmp/lazuli-update.XXXXXX)"
+BACKUP_PATH="${APP_DEST}.backup.$$"
+REPLACED=0
+
+cleanup() {
+  if [ -n "${MOUNT_DIR:-}" ] && [ -d "$MOUNT_DIR" ]; then
+    hdiutil detach "$MOUNT_DIR" -quiet >/dev/null 2>&1 || hdiutil detach "$MOUNT_DIR" -force -quiet >/dev/null 2>&1 || true
+    rmdir "$MOUNT_DIR" >/dev/null 2>&1 || true
+  fi
+  rm -f "$SCRIPT_PATH" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+i=0
+while [ "$i" -lt 80 ]; do
+  if ! kill -0 "$TARGET_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+  i=$((i + 1))
+done
+
+if ! hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" -quiet "$DMG_PATH"; then
+  open "$DMG_PATH" >/dev/null 2>&1 || true
+  exit 1
+fi
+
+SRC_APP=""
+for candidate in "$MOUNT_DIR"/*.app; do
+  if [ -d "$candidate" ]; then
+    SRC_APP="$candidate"
+    break
+  fi
+done
+
+if [ -z "$SRC_APP" ]; then
+  open "$DMG_PATH" >/dev/null 2>&1 || true
+  exit 1
+fi
+
+if [ -e "$APP_DEST" ]; then
+  if ! mv "$APP_DEST" "$BACKUP_PATH"; then
+    open "$DMG_PATH" >/dev/null 2>&1 || true
+    exit 1
+  fi
+fi
+
+if ditto "$SRC_APP" "$APP_DEST"; then
+  REPLACED=1
+  xattr -cr "$APP_DEST" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - "$APP_DEST" >/dev/null 2>&1 || true
+  rm -rf "$BACKUP_PATH" >/dev/null 2>&1 || true
+  rm -f "$DMG_PATH" >/dev/null 2>&1 || true
+  open "$APP_DEST" >/dev/null 2>&1 || true
+else
+  if [ "$REPLACED" -eq 0 ] && [ -e "$BACKUP_PATH" ]; then
+    rm -rf "$APP_DEST" >/dev/null 2>&1 || true
+    mv "$BACKUP_PATH" "$APP_DEST" >/dev/null 2>&1 || true
+  fi
+  open "$DMG_PATH" >/dev/null 2>&1 || true
+  exit 1
+fi
+"#;
+            std::fs::write(&script_path, script)
+                .map_err(|e| format!("Failed to write macOS updater script: {}", e))?;
+            let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+
+            std::process::Command::new("/bin/sh")
+                .arg(&script_path)
+                .arg(std::process::id().to_string())
+                .arg(&saved_path)
+                .arg(&app_dest)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to start macOS updater script: {}", e))?;
+
+            let app_clone = app.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                app_clone.exit(0);
+            });
+
+            return Ok("MACOS_AUTO_UPDATING".to_string());
+        }
 
         std::process::Command::new("open")
             .arg(&saved_path)
