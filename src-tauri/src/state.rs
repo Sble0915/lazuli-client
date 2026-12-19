@@ -72,6 +72,8 @@ pub struct ActiveRdp {
 pub struct AppState {
     pub sessions: Mutex<HashMap<String, ActiveSession>>,
     pub rdp_sessions: Mutex<HashMap<String, ActiveRdp>>,
+    pub pending_connects: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    pub hosts_lock: std::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -79,6 +81,8 @@ impl AppState {
         Self {
             sessions: Mutex::new(HashMap::new()),
             rdp_sessions: Mutex::new(HashMap::new()),
+            pending_connects: Mutex::new(HashMap::new()),
+            hosts_lock: std::sync::Mutex::new(()),
         }
     }
 }

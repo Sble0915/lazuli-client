@@ -75,18 +75,26 @@ pub struct ConnectRequest {
     pub passphrase: Option<String>,
     #[serde(default)]
     pub jump_hosts: Vec<ConnectJumpHopRequest>,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
     pub cols: u32,
     pub rows: u32,
 }
 
 #[tauri::command]
-pub fn hosts_list(app: AppHandle) -> Result<Vec<HostProfile>, String> {
+pub fn hosts_list(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<HostProfile>, String> {
+    let _guard = state.hosts_lock.lock().unwrap_or_else(|e| e.into_inner());
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     Ok(load_hosts(&hosts_store_path(dir)))
 }
 
 #[tauri::command]
-pub fn hosts_save(app: AppHandle, mut profile: HostProfile) -> Result<Vec<HostProfile>, String> {
+pub fn hosts_save(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut profile: HostProfile,
+) -> Result<Vec<HostProfile>, String> {
+    let _guard = state.hosts_lock.lock().unwrap_or_else(|e| e.into_inner());
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let path = hosts_store_path(dir);
     let mut hosts = load_hosts(&path);
@@ -106,7 +114,12 @@ pub fn hosts_save(app: AppHandle, mut profile: HostProfile) -> Result<Vec<HostPr
 }
 
 #[tauri::command]
-pub fn hosts_delete(app: AppHandle, host_id: String) -> Result<Vec<HostProfile>, String> {
+pub fn hosts_delete(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<Vec<HostProfile>, String> {
+    let _guard = state.hosts_lock.lock().unwrap_or_else(|e| e.into_inner());
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let path = hosts_store_path(dir);
     let mut hosts = load_hosts(&path);
@@ -181,18 +194,44 @@ pub async fn ssh_connect(
     };
 
     let session_id = Uuid::new_v4().to_string();
+    let remote_rdp_port = if req.rdp_port == 0 { 3389 } else { req.rdp_port };
+    let attempt_key = req
+        .attempt_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    state
+        .pending_connects
+        .lock()
+        .await
+        .insert(attempt_key.clone(), cancel_tx);
+
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<SshEvent>();
 
-    let ssh = Arc::new(
-        SshSession::connect(&cfg, ev_tx)
-            .await
-            .map_err(|e| format!("{:#}", e))?,
-    );
+    let connect_and_tunnel = async {
+        let ssh = Arc::new(
+            SshSession::connect(&cfg, ev_tx)
+                .await
+                .map_err(|e| format!("{:#}", e))?,
+        );
+        let tunnel = match LocalTunnel::start(Arc::clone(&ssh.handle), remote_rdp_port).await {
+            Ok(t) => t,
+            Err(e) => {
+                ssh.close().await;
+                return Err(format!("{:#}", e));
+            }
+        };
+        Ok::<_, String>((ssh, tunnel))
+    };
 
-    let remote_rdp_port = if req.rdp_port == 0 { 3389 } else { req.rdp_port };
-    let tunnel = LocalTunnel::start(Arc::clone(&ssh.handle), remote_rdp_port)
-        .await
-        .map_err(|e| format!("{:#}", e))?;
+    let connect_result = tokio::select! {
+        res = connect_and_tunnel => res,
+        _ = cancel_rx => Err("CANCELLED".to_string()),
+    };
+    state.pending_connects.lock().await.remove(&attempt_key);
+    let (ssh, tunnel) = connect_result?;
+
     let local_rdp_port = tunnel.local_port;
     let has_rdp_password = cached_password.is_some();
 
@@ -242,6 +281,17 @@ pub async fn ssh_connect(
         remote_rdp_port,
         has_rdp_password,
     })
+}
+
+#[tauri::command]
+pub async fn ssh_cancel_connect(
+    state: State<'_, AppState>,
+    attempt_id: String,
+) -> Result<(), String> {
+    if let Some(cancel_tx) = state.pending_connects.lock().await.remove(&attempt_id) {
+        let _ = cancel_tx.send(());
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Plus,
@@ -15,6 +15,7 @@ import {
   Keyboard,
   Lock,
   Route,
+  Loader2,
 } from "lucide-react";
 import { HostModal } from "./components/HostModal";
 import { ConnectAuthModal, type JumpHopCredInput } from "./components/ConnectAuthModal";
@@ -43,6 +44,31 @@ function detectMobileViewport(): boolean {
   );
 }
 
+interface PendingConnect {
+  attemptId: string;
+  host: HostProfile;
+  hops: ResolvedJumpHop[];
+  fromSaved: boolean;
+}
+
+function createAttemptId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `attempt-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isAuthError(errText: string): boolean {
+  const lower = errText.toLowerCase();
+  return (
+    lower.includes("authentication") ||
+    lower.includes("rejected by server") ||
+    lower.includes("private key") ||
+    lower.includes("passphrase") ||
+    lower.includes("decode")
+  );
+}
+
 export function App() {
   const [hosts, setHosts] = useState<HostProfile[]>([]);
   const [tabs, setTabs] = useState<SessionTab[]>([]);
@@ -55,8 +81,17 @@ export function App() {
   const [authPromptHops, setAuthPromptHops] = useState<ResolvedJumpHop[]>([]);
   const [authPromptError, setAuthPromptError] = useState<string | null>(null);
   const [deleteConfirmHost, setDeleteConfirmHost] = useState<HostProfile | null>(null);
-  const [connecting, setConnecting] = useState<boolean>(false);
+  const [pendingConnects, setPendingConnects] = useState<PendingConnect[]>([]);
+  const [modalAttemptId, setModalAttemptId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  const modalAttemptIdRef = useRef<string | null>(null);
+  const authPromptHostRef = useRef<HostProfile | null>(null);
+  const cancelledAttemptsRef = useRef<Set<string>>(new Set());
+  const hostsRef = useRef<HostProfile[]>([]);
+
+  hostsRef.current = hosts;
+  authPromptHostRef.current = authPromptHost;
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -82,13 +117,38 @@ export function App() {
 
   const handleSaveHost = async (profile: HostProfile) => {
     const updated = await invoke<HostProfile[]>("hosts_save", { profile });
+    hostsRef.current = updated;
     setHosts(updated);
     showToast(`서버 '${profile.name}' 저장됨`);
   };
 
   const handleDeleteHost = async (hostId: string) => {
     const updated = await invoke<HostProfile[]>("hosts_delete", { hostId });
+    hostsRef.current = updated;
     setHosts(updated);
+  };
+
+  const clearAuthModal = () => {
+    modalAttemptIdRef.current = null;
+    authPromptHostRef.current = null;
+    setModalAttemptId(null);
+    setAuthPromptHost(null);
+    setAuthPromptHops([]);
+    setAuthPromptError(null);
+  };
+
+  const cancelConnectAttempt = async (attemptId: string) => {
+    cancelledAttemptsRef.current.add(attemptId);
+    setPendingConnects((prev) => prev.filter((p) => p.attemptId !== attemptId));
+    if (modalAttemptIdRef.current === attemptId) {
+      clearAuthModal();
+    }
+    await invoke("ssh_cancel_connect", { attemptId }).catch(() => {});
+  };
+
+  const detachModalToBackground = () => {
+    clearAuthModal();
+    showToast("백그라운드에서 연결을 계속 시도합니다. 다른 서버에 바로 연결할 수 있습니다.");
   };
 
   const connectToHost = async (
@@ -103,8 +163,13 @@ export function App() {
     },
     fromSaved: boolean
   ) => {
-    setConnecting(true);
-    if (fromSaved) {
+    const attemptId = createAttemptId();
+    setPendingConnects((prev) => [...prev, { attemptId, host, hops, fromSaved }]);
+    if (!fromSaved) {
+      modalAttemptIdRef.current = attemptId;
+      setModalAttemptId(attemptId);
+      setAuthPromptError(null);
+    } else {
       showToast(`'${host.name}' 저장된 인증 정보로 자동 연결 중...`);
     }
     try {
@@ -138,10 +203,19 @@ export function App() {
           key_data: host.key_data ?? null,
           passphrase: creds.passphrase,
           jump_hosts: jumpHostsPayload,
+          attempt_id: attemptId,
           cols: isMobile ? 56 : 120,
           rows: isMobile ? 24 : 34,
         },
       });
+
+      setPendingConnects((prev) => prev.filter((p) => p.attemptId !== attemptId));
+
+      if (cancelledAttemptsRef.current.has(attemptId)) {
+        cancelledAttemptsRef.current.delete(attemptId);
+        await invoke("ssh_disconnect", { sessionId: res.session_id }).catch(() => {});
+        return;
+      }
 
       // Persist or clear saved credentials when connecting from the auth modal
       let effectiveHost = host;
@@ -156,7 +230,7 @@ export function App() {
             continue;
           }
           seenJumpIds.add(hop.hostId);
-          const hopHost = hosts.find((h) => h.id === hop.hostId);
+          const hopHost = hostsRef.current.find((h) => h.id === hop.hostId);
           if (!hopHost) continue;
 
           const hopCred = creds.jumpCreds[hop.key];
@@ -190,6 +264,7 @@ export function App() {
             }).catch(() => null);
             if (savedList) {
               latestHosts = savedList;
+              hostsRef.current = savedList;
             }
           }
         }
@@ -242,6 +317,7 @@ export function App() {
           }).catch(() => null);
           if (savedList) {
             latestHosts = savedList;
+            hostsRef.current = savedList;
             effectiveHost = updatedProfile;
           }
         }
@@ -265,21 +341,41 @@ export function App() {
       };
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(res.session_id);
-      setAuthPromptHost(null);
-      setAuthPromptHops([]);
-      setAuthPromptError(null);
-      if (isMobile) setSidebarOpen(false);
+      if (modalAttemptIdRef.current === attemptId) {
+        clearAuthModal();
+      }
+      if (isMobile && !authPromptHostRef.current) {
+        setSidebarOpen(false);
+      }
       if (hops.length > 0) {
         const routeSummary = hops.map((h) => h.label).join(" → ");
         showToast(
-          `연결 완료 (ProxyJump: ${routeSummary}) · 내장 RDP 터널(127.0.0.1:${res.local_rdp_port}) 준비됨`
+          `'${host.name}' 연결 완료 (ProxyJump: ${routeSummary}) · 내장 RDP 터널(127.0.0.1:${res.local_rdp_port}) 준비됨`
         );
       } else {
-        showToast(`연결 완료 · 내장 RDP 터널(127.0.0.1:${res.local_rdp_port}) 준비됨`);
+        showToast(`'${host.name}' 연결 완료 · 내장 RDP 터널(127.0.0.1:${res.local_rdp_port}) 준비됨`);
       }
     } catch (err) {
+      setPendingConnects((prev) => prev.filter((p) => p.attemptId !== attemptId));
       const errText = String(err);
-      if (fromSaved) {
+      const wasCancelled =
+        cancelledAttemptsRef.current.has(attemptId) || errText === "CANCELLED";
+      cancelledAttemptsRef.current.delete(attemptId);
+      if (wasCancelled) {
+        if (modalAttemptIdRef.current === attemptId) {
+          clearAuthModal();
+        }
+        showToast(`'${host.name}' 연결 시도를 취소했습니다.`);
+        return;
+      }
+
+      const ownedByOpenModal = modalAttemptIdRef.current === attemptId;
+      if (ownedByOpenModal) {
+        modalAttemptIdRef.current = null;
+        setModalAttemptId(null);
+        setAuthPromptError(errText);
+        showToast(`'${host.name}' 연결 실패: ${errText}`);
+      } else if (fromSaved && isAuthError(errText) && !authPromptHostRef.current) {
         // Saved credentials failed (e.g., password changed): re-open auth modal
         setAuthPromptError(
           `저장된 비밀번호로 접속에 실패했습니다. 다시 입력해 주세요. (${errText})`
@@ -287,16 +383,18 @@ export function App() {
         setAuthPromptHops(hops);
         setAuthPromptHost(host);
       } else {
-        setAuthPromptError(errText);
-        showToast(`연결 실패: ${errText}`);
+        showToast(`'${host.name}' 연결 실패: ${errText}`);
       }
-    } finally {
-      setConnecting(false);
     }
   };
 
   const handleHostClick = (host: HostProfile) => {
-    if (connecting) return;
+    if (pendingConnects.some((p) => p.host.id === host.id)) {
+      showToast(
+        `'${host.name}' 이미 연결 시도 중입니다. 취소(×) 후 재시도하거나 다른 서버에 연결할 수 있습니다.`
+      );
+      return;
+    }
     const resolved = resolveJumpChain(host, hosts);
     if (!resolved.ok) {
       showToast(resolved.error);
@@ -315,7 +413,7 @@ export function App() {
       }
 
       if (host.auth_mode === "password" && host.saved_password) {
-        connectToHost(
+        void connectToHost(
           host,
           resolved.hops,
           {
@@ -330,7 +428,7 @@ export function App() {
         return;
       }
       if (host.auth_mode === "private_key") {
-        connectToHost(
+        void connectToHost(
           host,
           resolved.hops,
           {
@@ -346,6 +444,8 @@ export function App() {
       }
     }
 
+    modalAttemptIdRef.current = null;
+    setModalAttemptId(null);
     setAuthPromptError(null);
     setAuthPromptHops(resolved.hops);
     setAuthPromptHost(host);
@@ -501,20 +601,35 @@ export function App() {
             ) : (
               hosts.map((h) => {
                 const jumpSummary = formatJumpSummary(h, hosts);
+                const pending = pendingConnects.find((p) => p.host.id === h.id);
                 return (
                 <div
                   key={h.id}
-                  className="group rounded-xl border border-white/5 bg-[#1e1e2e]/80 p-2.5 transition hover:border-[#cba6f7]/40"
+                  className={`group rounded-xl border bg-[#1e1e2e]/80 p-2.5 transition ${
+                    pending
+                      ? "border-[#f9e2af]/45"
+                      : "border-white/5 hover:border-[#cba6f7]/40"
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <button
+                      type="button"
                       onClick={() => handleHostClick(h)}
-                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
                     >
-                      <Server className="h-4 w-4 shrink-0 text-[#89b4fa]" />
+                      {pending ? (
+                        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#f9e2af]" />
+                      ) : (
+                        <Server className="h-4 w-4 shrink-0 text-[#89b4fa]" />
+                      )}
                       <div className="min-w-0">
                         <div className="flex items-center gap-1 text-xs font-medium text-[#cdd6f4]">
                           <span className="truncate">{h.name}</span>
+                          {pending && (
+                            <span className="shrink-0 rounded-full bg-[#f9e2af]/15 px-1.5 py-0.5 text-[9px] font-semibold text-[#f9e2af]">
+                              연결 중
+                            </span>
+                          )}
                           {h.save_password && (
                             <Lock
                               className="h-2.5 w-2.5 shrink-0 text-[#a6e3a1]"
@@ -535,25 +650,40 @@ export function App() {
                     </button>
                     <div
                       className={`flex shrink-0 items-center gap-0.5 transition ${
-                        isMobile ? "opacity-100" : "opacity-65 group-hover:opacity-100"
+                        isMobile || pending
+                          ? "opacity-100"
+                          : "opacity-65 group-hover:opacity-100"
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => setModalHost(h)}
-                        title="서버 설정 수정"
-                        className="rounded p-1.5 text-[#a6adc8] hover:bg-white/10 hover:text-white"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeleteConfirmHost(h)}
-                        title="서버 삭제"
-                        className="rounded p-1.5 text-[#f38ba8] hover:bg-[#f38ba8]/15"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      {pending ? (
+                        <button
+                          type="button"
+                          onClick={() => void cancelConnectAttempt(pending.attemptId)}
+                          title="연결 시도 취소"
+                          className="cursor-pointer rounded p-1.5 text-[#f9e2af] hover:bg-[#f9e2af]/15"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setModalHost(h)}
+                            title="서버 설정 수정"
+                            className="cursor-pointer rounded p-1.5 text-[#a6adc8] hover:bg-white/10 hover:text-white"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteConfirmHost(h)}
+                            title="서버 삭제"
+                            className="cursor-pointer rounded p-1.5 text-[#f38ba8] hover:bg-[#f38ba8]/15"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -608,6 +738,23 @@ export function App() {
                 </div>
               );
             })}
+            {pendingConnects.map((p) => (
+              <div
+                key={p.attemptId}
+                className="flex max-w-[170px] shrink-0 items-center gap-1.5 rounded-xl border border-[#f9e2af]/35 bg-[#f9e2af]/10 px-2.5 py-1 text-xs text-[#f9e2af]"
+              >
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                <span className="truncate font-medium">{p.host.name}</span>
+                <button
+                  type="button"
+                  onClick={() => void cancelConnectAttempt(p.attemptId)}
+                  title="연결 시도 취소"
+                  className="cursor-pointer rounded p-0.5 hover:bg-[#f9e2af]/20"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
           </div>
 
           {/* Non-Destructive View Switcher (CLI | RDP | SFTP | Split) */}
@@ -703,14 +850,28 @@ export function App() {
                 Lazuli 올인원 워크스페이스 (SSH · SFTP · 내장 RDP)
               </div>
               <p className="max-w-sm text-xs leading-relaxed">
-                서버에 연결하면 SSH CLI, SFTP 파일 탐색기, 그리고 <strong>내장 IronRDP 그래픽 탭</strong>을 한 앱에서 즉시 전환할 수 있습니다.
+                서버 목록에서 접속하거나 새 서버를 추가하면 SSH CLI, SFTP 파일 탐색기, 그리고 <strong>내장 IronRDP 그래픽 탭</strong>을 한 앱에서 즉시 전환할 수 있습니다.
               </p>
-              <button
-                onClick={() => setSidebarOpen(true)}
-                className="mt-1 rounded-xl bg-[#cba6f7] px-4 py-2 text-xs font-semibold text-[#11111b]"
-              >
-                서버 선택 / 추가
-              </button>
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                {!sidebarOpen && (
+                  <button
+                    type="button"
+                    onClick={() => setSidebarOpen(true)}
+                    className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/15 bg-[#1e1e2e] px-4 py-2 text-xs font-medium text-[#cdd6f4] transition hover:border-[#cba6f7]/40 hover:bg-[#252538] active:scale-[0.98]"
+                  >
+                    <PanelLeft className="h-3.5 w-3.5 text-[#89b4fa]" />
+                    <span>서버 목록 열기</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setModalHost(null)}
+                  className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#cba6f7] px-4 py-2 text-xs font-semibold text-[#11111b] transition hover:bg-[#b4befe] active:scale-[0.98]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>새 서버 추가</span>
+                </button>
+              </div>
             </div>
           ) : (
             tabs.map((tab) => {
@@ -806,17 +967,19 @@ export function App() {
 
       {authPromptHost && (
         <ConnectAuthModal
+          key={authPromptHost.id}
           host={authPromptHost}
           jumpHops={authPromptHops}
-          connecting={connecting}
+          connecting={modalAttemptId !== null}
           errorMessage={authPromptError}
           onCancel={() => {
-            if (!connecting) {
-              setAuthPromptHost(null);
-              setAuthPromptHops([]);
-              setAuthPromptError(null);
+            if (modalAttemptIdRef.current) {
+              void cancelConnectAttempt(modalAttemptIdRef.current);
+            } else {
+              clearAuthModal();
             }
           }}
+          onBackground={modalAttemptId ? detachModalToBackground : undefined}
           onSubmit={handleConnectSubmit}
         />
       )}

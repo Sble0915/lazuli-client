@@ -14,6 +14,7 @@ pub fn run() {
             commands::hosts_save,
             commands::hosts_delete,
             commands::ssh_connect,
+            commands::ssh_cancel_connect,
             commands::ssh_write,
             commands::ssh_resize,
             commands::ssh_disconnect,

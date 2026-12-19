@@ -202,6 +202,21 @@ fn make_russh_config() -> Arc<client::Config> {
     })
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn with_timeout<T, F>(
+    dur: Duration,
+    fut: F,
+    timeout_msg: impl FnOnce() -> String,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    tokio::time::timeout(dur, fut)
+        .await
+        .map_err(|_| anyhow!("{}", timeout_msg()))?
+}
+
 async fn authenticate_handle(
     handle: &mut Handle<ClientHandler>,
     username: &str,
@@ -287,9 +302,23 @@ impl SshSession {
         let mut jump_disconnect_reasons: Vec<(String, Arc<Mutex<Option<String>>>)> = Vec::new();
 
         let handle = if cfg.jump_hosts.is_empty() {
-            let tcp = tokio::net::TcpStream::connect((cfg.host.as_str(), target_port))
-                .await
-                .with_context(|| format!("Failed to connect to {}:{}", cfg.host, target_port))?;
+            let tcp = with_timeout(
+                CONNECT_TIMEOUT,
+                async {
+                    tokio::net::TcpStream::connect((cfg.host.as_str(), target_port))
+                        .await
+                        .with_context(|| format!("Failed to connect to {}:{}", cfg.host, target_port))
+                },
+                || {
+                    format!(
+                        "Connection timed out after {}s ({}:{})",
+                        CONNECT_TIMEOUT.as_secs(),
+                        cfg.host,
+                        target_port
+                    )
+                },
+            )
+            .await?;
             let _ = tcp.set_nodelay(true);
 
             let tracked = TrackedStream {
@@ -301,13 +330,38 @@ impl SshSession {
             let handler = ClientHandler {
                 disconnect_reason: Arc::clone(&disconnect_reason),
             };
-            let mut h = client::connect_stream(make_russh_config(), tracked, handler)
-                .await
-                .with_context(|| {
-                    format!("SSH handshake failed with {}:{}", cfg.host, target_port)
-                })?;
+            let mut h = with_timeout(
+                CONNECT_TIMEOUT,
+                async {
+                    client::connect_stream(make_russh_config(), tracked, handler)
+                        .await
+                        .with_context(|| {
+                            format!("SSH handshake failed with {}:{}", cfg.host, target_port)
+                        })
+                },
+                || {
+                    format!(
+                        "SSH handshake timed out after {}s ({}:{})",
+                        CONNECT_TIMEOUT.as_secs(),
+                        cfg.host,
+                        target_port
+                    )
+                },
+            )
+            .await?;
 
-            authenticate_handle(&mut h, &cfg.username, &cfg.auth, &target_label).await?;
+            with_timeout(
+                CONNECT_TIMEOUT,
+                authenticate_handle(&mut h, &cfg.username, &cfg.auth, &target_label),
+                || {
+                    format!(
+                        "{}: SSH authentication timed out after {}s",
+                        target_label,
+                        CONNECT_TIMEOUT.as_secs()
+                    )
+                },
+            )
+            .await?;
             h
         } else {
             for (idx, hop) in cfg.jump_hosts.iter().enumerate() {
@@ -321,49 +375,115 @@ impl SshSession {
 
                 let connect_hop_res: Result<Handle<ClientHandler>> = async {
                     let mut h = if idx == 0 {
-                        let tcp = tokio::net::TcpStream::connect((hop.host.as_str(), hop_port))
-                            .await
-                            .with_context(|| {
-                                format!("{}: Failed to connect to {}:{}", hop_label, hop.host, hop_port)
-                            })?;
+                        let tcp = with_timeout(
+                            CONNECT_TIMEOUT,
+                            async {
+                                tokio::net::TcpStream::connect((hop.host.as_str(), hop_port))
+                                    .await
+                                    .with_context(|| {
+                                        format!("{}: Failed to connect to {}:{}", hop_label, hop.host, hop_port)
+                                    })
+                            },
+                            || {
+                                format!(
+                                    "{}: Connection timed out after {}s ({}:{})",
+                                    hop_label,
+                                    CONNECT_TIMEOUT.as_secs(),
+                                    hop.host,
+                                    hop_port
+                                )
+                            },
+                        )
+                        .await?;
                         let _ = tcp.set_nodelay(true);
                         let tracked = TrackedStream {
                             inner: tcp,
                             io_error: Arc::clone(&hop_io_error),
                             label: hop_label.clone(),
                         };
-                        client::connect_stream(make_russh_config(), tracked, hop_handler)
-                            .await
-                            .with_context(|| format!("{}: SSH handshake failed", hop_label))?
+                        with_timeout(
+                            CONNECT_TIMEOUT,
+                            async {
+                                client::connect_stream(make_russh_config(), tracked, hop_handler)
+                                    .await
+                                    .with_context(|| format!("{}: SSH handshake failed", hop_label))
+                            },
+                            || {
+                                format!(
+                                    "{}: SSH handshake timed out after {}s",
+                                    hop_label,
+                                    CONNECT_TIMEOUT.as_secs()
+                                )
+                            },
+                        )
+                        .await?
                     } else {
                         let prev = jump_handles
                             .last()
                             .ok_or_else(|| anyhow!("{}: missing previous jump session", hop_label))?;
-                        let channel = prev
-                            .channel_open_direct_tcpip(
-                                &hop.host,
-                                u32::from(hop_port),
-                                "127.0.0.1",
-                                0,
-                            )
-                            .await
-                            .with_context(|| {
-                                format!(
-                                    "{}: Failed to open direct-tcpip forward to {}:{}",
-                                    hop_label, hop.host, hop_port
+                        let channel = with_timeout(
+                            CONNECT_TIMEOUT,
+                            async {
+                                prev.channel_open_direct_tcpip(
+                                    &hop.host,
+                                    u32::from(hop_port),
+                                    "127.0.0.1",
+                                    0,
                                 )
-                            })?;
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "{}: Failed to open direct-tcpip forward to {}:{}",
+                                        hop_label, hop.host, hop_port
+                                    )
+                                })
+                            },
+                            || {
+                                format!(
+                                    "{}: ProxyJump forwarding timed out after {}s ({}:{})",
+                                    hop_label,
+                                    CONNECT_TIMEOUT.as_secs(),
+                                    hop.host,
+                                    hop_port
+                                )
+                            },
+                        )
+                        .await?;
                         let tracked = TrackedStream {
                             inner: channel.into_stream(),
                             io_error: Arc::clone(&hop_io_error),
                             label: hop_label.clone(),
                         };
-                        client::connect_stream(make_russh_config(), tracked, hop_handler)
-                            .await
-                            .with_context(|| format!("{}: SSH handshake failed", hop_label))?
+                        with_timeout(
+                            CONNECT_TIMEOUT,
+                            async {
+                                client::connect_stream(make_russh_config(), tracked, hop_handler)
+                                    .await
+                                    .with_context(|| format!("{}: SSH handshake failed", hop_label))
+                            },
+                            || {
+                                format!(
+                                    "{}: SSH handshake timed out after {}s",
+                                    hop_label,
+                                    CONNECT_TIMEOUT.as_secs()
+                                )
+                            },
+                        )
+                        .await?
                     };
 
-                    authenticate_handle(&mut h, &hop.username, &hop.auth, &hop_label).await?;
+                    with_timeout(
+                        CONNECT_TIMEOUT,
+                        authenticate_handle(&mut h, &hop.username, &hop.auth, &hop_label),
+                        || {
+                            format!(
+                                "{}: SSH authentication timed out after {}s",
+                                hop_label,
+                                CONNECT_TIMEOUT.as_secs()
+                            )
+                        },
+                    )
+                    .await?;
                     Ok(h)
                 }
                 .await;
@@ -384,20 +504,35 @@ impl SshSession {
                 let last_jump = jump_handles
                     .last()
                     .ok_or_else(|| anyhow!("Missing jump handle for ProxyJump"))?;
-                let channel = last_jump
-                    .channel_open_direct_tcpip(
-                        &cfg.host,
-                        u32::from(target_port),
-                        "127.0.0.1",
-                        0,
-                    )
-                    .await
-                    .with_context(|| {
+                let channel = with_timeout(
+                    CONNECT_TIMEOUT,
+                    async {
+                        last_jump
+                            .channel_open_direct_tcpip(
+                                &cfg.host,
+                                u32::from(target_port),
+                                "127.0.0.1",
+                                0,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "{}: Failed to forward via ProxyJump to {}:{}",
+                                    target_label, cfg.host, target_port
+                                )
+                            })
+                    },
+                    || {
                         format!(
-                            "{}: Failed to forward via ProxyJump to {}:{}",
-                            target_label, cfg.host, target_port
+                            "{}: ProxyJump forwarding timed out after {}s ({}:{})",
+                            target_label,
+                            CONNECT_TIMEOUT.as_secs(),
+                            cfg.host,
+                            target_port
                         )
-                    })?;
+                    },
+                )
+                .await?;
 
                 let tracked = TrackedStream {
                     inner: channel.into_stream(),
@@ -408,16 +543,40 @@ impl SshSession {
                     disconnect_reason: Arc::clone(&disconnect_reason),
                 };
 
-                let mut h = client::connect_stream(make_russh_config(), tracked, handler)
-                    .await
-                    .with_context(|| {
+                let mut h = with_timeout(
+                    CONNECT_TIMEOUT,
+                    async {
+                        client::connect_stream(make_russh_config(), tracked, handler)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "{}: SSH handshake failed over ProxyJump",
+                                    target_label
+                                )
+                            })
+                    },
+                    || {
                         format!(
-                            "{}: SSH handshake failed over ProxyJump",
-                            target_label
+                            "{}: SSH handshake over ProxyJump timed out after {}s",
+                            target_label,
+                            CONNECT_TIMEOUT.as_secs()
                         )
-                    })?;
+                    },
+                )
+                .await?;
 
-                authenticate_handle(&mut h, &cfg.username, &cfg.auth, &target_label).await?;
+                with_timeout(
+                    CONNECT_TIMEOUT,
+                    authenticate_handle(&mut h, &cfg.username, &cfg.auth, &target_label),
+                    || {
+                        format!(
+                            "{}: SSH authentication timed out after {}s",
+                            target_label,
+                            CONNECT_TIMEOUT.as_secs()
+                        )
+                    },
+                )
+                .await?;
                 Ok(h)
             }
             .await;
@@ -431,42 +590,90 @@ impl SshSession {
             }
         };
 
-        let mut channel = match handle.channel_open_session().await {
+        let mut channel = match with_timeout(
+            CONNECT_TIMEOUT,
+            async {
+                handle
+                    .channel_open_session()
+                    .await
+                    .context("Failed to open SSH session channel")
+            },
+            || {
+                format!(
+                    "{}: Opening SSH session channel timed out after {}s",
+                    target_label,
+                    CONNECT_TIMEOUT.as_secs()
+                )
+            },
+        )
+        .await
+        {
             Ok(ch) => ch,
             Err(err) => {
                 let _ = handle
                     .disconnect(Disconnect::ByApplication, "Channel open failed", "en")
                     .await;
                 disconnect_handles(&jump_handles).await;
-                return Err(err).context("Failed to open SSH session channel");
+                return Err(err);
             }
         };
 
-        if let Err(err) = channel
-            .request_pty(
-                false,
-                "xterm-256color",
-                cfg.cols.clamp(20, 500),
-                cfg.rows.clamp(5, 200),
-                0,
-                0,
-                &[],
-            )
-            .await
+        if let Err(err) = with_timeout(
+            CONNECT_TIMEOUT,
+            async {
+                channel
+                    .request_pty(
+                        false,
+                        "xterm-256color",
+                        cfg.cols.clamp(20, 500),
+                        cfg.rows.clamp(5, 200),
+                        0,
+                        0,
+                        &[],
+                    )
+                    .await
+                    .context("Failed to request PTY")
+            },
+            || {
+                format!(
+                    "{}: PTY request timed out after {}s",
+                    target_label,
+                    CONNECT_TIMEOUT.as_secs()
+                )
+            },
+        )
+        .await
         {
             let _ = handle
                 .disconnect(Disconnect::ByApplication, "PTY request failed", "en")
                 .await;
             disconnect_handles(&jump_handles).await;
-            return Err(err).context("Failed to request PTY");
+            return Err(err);
         }
 
-        if let Err(err) = channel.request_shell(false).await {
+        if let Err(err) = with_timeout(
+            CONNECT_TIMEOUT,
+            async {
+                channel
+                    .request_shell(false)
+                    .await
+                    .context("Failed to start interactive shell")
+            },
+            || {
+                format!(
+                    "{}: Shell start timed out after {}s",
+                    target_label,
+                    CONNECT_TIMEOUT.as_secs()
+                )
+            },
+        )
+        .await
+        {
             let _ = handle
                 .disconnect(Disconnect::ByApplication, "Shell start failed", "en")
                 .await;
             disconnect_handles(&jump_handles).await;
-            return Err(err).context("Failed to start interactive shell");
+            return Err(err);
         }
 
         let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<PtyCommand>();
@@ -668,5 +875,29 @@ mod tests {
         assert_eq!(decoded.jump_hosts[0].port, 2222);
         assert_eq!(decoded.jump_hosts[1].host, "10.10.0.1");
         assert_eq!(decoded.host, "10.10.0.20");
+    }
+
+    #[tokio::test]
+    async fn with_timeout_errors_when_future_stalls() {
+        let err = with_timeout(
+            Duration::from_millis(20),
+            std::future::pending::<Result<()>>(),
+            || "connection stalled".to_string(),
+        )
+        .await
+        .expect_err("expected timeout error");
+        assert_eq!(err.to_string(), "connection stalled");
+    }
+
+    #[tokio::test]
+    async fn with_timeout_returns_ok_when_future_completes() {
+        let val = with_timeout(
+            Duration::from_millis(200),
+            async { Ok(42u32) },
+            || "should not time out".to_string(),
+        )
+        .await
+        .expect("expected immediate ok");
+        assert_eq!(val, 42);
     }
 }

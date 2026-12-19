@@ -15,6 +15,7 @@ interface ConnectAuthModalProps {
   connecting: boolean;
   errorMessage?: string | null;
   onCancel: () => void;
+  onBackground?: () => void;
   onSubmit: (creds: {
     password: string | null;
     passphrase: string | null;
@@ -30,6 +31,7 @@ export const ConnectAuthModal: React.FC<ConnectAuthModalProps> = ({
   connecting,
   errorMessage,
   onCancel,
+  onBackground,
   onSubmit,
 }) => {
   const [password, setPassword] = useState(
@@ -125,7 +127,7 @@ export const ConnectAuthModal: React.FC<ConnectAuthModalProps> = ({
           <button
             type="button"
             onClick={onCancel}
-            className="rounded-lg p-1 text-[#a6adc8] hover:bg-white/10"
+            className="cursor-pointer rounded-lg p-1 text-[#a6adc8] hover:bg-white/10"
           >
             <X className="h-4 w-4" />
           </button>
@@ -281,18 +283,26 @@ export const ConnectAuthModal: React.FC<ConnectAuthModalProps> = ({
         </label>
 
         <div className="flex justify-end gap-2">
+          {connecting && onBackground && (
+            <button
+              type="button"
+              onClick={onBackground}
+              className="mr-auto cursor-pointer rounded-xl border border-[#89b4fa]/30 bg-[#89b4fa]/10 px-3 py-2 text-xs font-medium text-[#89b4fa] hover:bg-[#89b4fa]/20"
+            >
+              백그라운드
+            </button>
+          )}
           <button
             type="button"
-            disabled={connecting}
             onClick={onCancel}
-            className="rounded-xl border border-white/10 px-4 py-2 text-xs text-[#a6adc8] hover:bg-white/5"
+            className="cursor-pointer rounded-xl border border-white/10 px-4 py-2 text-xs text-[#a6adc8] hover:bg-white/5"
           >
-            취소
+            {connecting ? "연결 취소" : "취소"}
           </button>
           <button
             type="submit"
             disabled={connecting}
-            className="rounded-xl bg-[#cba6f7] px-4 py-2 text-xs font-semibold text-[#11111b] hover:bg-[#b4befe] disabled:opacity-50"
+            className="cursor-pointer rounded-xl bg-[#cba6f7] px-4 py-2 text-xs font-semibold text-[#11111b] hover:bg-[#b4befe] disabled:opacity-50"
           >
             {connecting ? "연결 중..." : "연결"}
           </button>
