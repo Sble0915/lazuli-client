@@ -101,3 +101,25 @@ export type RdpInputCommand =
   | { type: "resize"; width: number; height: number }
   | { type: "refresh_full" }
   | { type: "close" };
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  notes: string;
+  published_at?: string | null;
+  release_url: string;
+  asset_name?: string | null;
+  download_url?: string | null;
+  sha256?: string | null;
+  asset_size?: number | null;
+  platform_key: string;
+  can_auto_install: boolean;
+}
+
+export interface UpdateDownloadProgress {
+  downloaded: number;
+  total?: number | null;
+  percent?: number | null;
+}

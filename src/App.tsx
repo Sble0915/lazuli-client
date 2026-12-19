@@ -16,9 +16,12 @@ import {
   Lock,
   Route,
   Loader2,
+  RefreshCw,
+  Download,
 } from "lucide-react";
 import { HostModal } from "./components/HostModal";
 import { ConnectAuthModal, type JumpHopCredInput } from "./components/ConnectAuthModal";
+import { UpdateModal } from "./components/UpdateModal";
 import { TerminalView } from "./components/TerminalView";
 import { SftpBrowser } from "./components/SftpBrowser";
 import { RdpCanvasView } from "./components/RdpCanvasView";
@@ -33,6 +36,7 @@ import type {
   HostProfile,
   OscLazuliEvent,
   SessionTab,
+  UpdateInfo,
   ViewMode,
 } from "./types/protocol";
 
@@ -83,12 +87,18 @@ export function App() {
   const [deleteConfirmHost, setDeleteConfirmHost] = useState<HostProfile | null>(null);
   const [pendingConnects, setPendingConnects] = useState<PendingConnect[]>([]);
   const [modalAttemptId, setModalAttemptId] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState<string>("0.3.0");
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [showUpdateModal, setShowUpdateModal] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const modalAttemptIdRef = useRef<string | null>(null);
   const authPromptHostRef = useRef<HostProfile | null>(null);
   const cancelledAttemptsRef = useRef<Set<string>>(new Set());
   const hostsRef = useRef<HostProfile[]>([]);
+  const checkingUpdateRef = useRef<boolean>(false);
+  const startupUpdateCheckedRef = useRef<boolean>(false);
 
   hostsRef.current = hosts;
   authPromptHostRef.current = authPromptHost;
@@ -100,6 +110,35 @@ export function App() {
     }, 4000);
   };
 
+  const checkForUpdate = async (manual: boolean) => {
+    if (checkingUpdateRef.current) return;
+    checkingUpdateRef.current = true;
+    setCheckingUpdate(true);
+    try {
+      const info = await invoke<UpdateInfo>("app_check_update");
+      setAppVersion(info.current_version);
+      setUpdateInfo(info);
+      if (info.has_update) {
+        if (manual) {
+          setShowUpdateModal(true);
+        } else {
+          showToast(
+            `새 버전 v${info.latest_version}을(를) 사용할 수 있습니다. 업데이트 버튼을 눌러 확인하세요.`
+          );
+        }
+      } else if (manual) {
+        showToast(`현재 최신 버전입니다 (v${info.current_version}).`);
+      }
+    } catch (err) {
+      if (manual) {
+        showToast(`업데이트 확인 실패: ${String(err)}`);
+      }
+    } finally {
+      checkingUpdateRef.current = false;
+      setCheckingUpdate(false);
+    }
+  };
+
   useEffect(() => {
     invoke<HostProfile[]>("hosts_list")
       .then((loaded) => {
@@ -107,6 +146,15 @@ export function App() {
         if (loaded.length === 0) setSidebarOpen(true);
       })
       .catch(() => {});
+
+    invoke<string>("app_version")
+      .then(setAppVersion)
+      .catch(() => {});
+
+    if (!startupUpdateCheckedRef.current) {
+      startupUpdateCheckedRef.current = true;
+      void checkForUpdate(false);
+    }
 
     const onResize = () => {
       setIsMobile(detectMobileViewport());
@@ -691,6 +739,43 @@ export function App() {
               })
             )}
           </div>
+
+          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-white/10 px-3 py-2.5">
+            <span className="font-mono text-[11px] text-[#7f849c]">
+              v{appVersion}
+            </span>
+            {updateInfo?.has_update ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setShowUpdateModal(true)}
+                  className="flex cursor-pointer items-center gap-1 rounded-lg bg-[#cba6f7]/20 px-2.5 py-1 text-[11px] font-semibold text-[#cba6f7] ring-1 ring-[#cba6f7]/40 transition hover:bg-[#cba6f7]/30"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>v{updateInfo.latest_version} 업데이트</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={checkingUpdate}
+                  onClick={() => void checkForUpdate(true)}
+                  title="업데이트 다시 확인"
+                  className="cursor-pointer rounded-lg p-1 text-[#a6adc8] hover:bg-white/10 hover:text-white disabled:opacity-40"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={() => void checkForUpdate(true)}
+                className="flex cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-[#1e1e2e] px-2.5 py-1 text-[11px] text-[#a6adc8] transition hover:border-[#cba6f7]/40 hover:text-[#cdd6f4] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${checkingUpdate ? "animate-spin" : ""}`} />
+                <span>{checkingUpdate ? "확인 중..." : "업데이트 확인"}</span>
+              </button>
+            )}
+          </div>
         </aside>
       )}
 
@@ -836,6 +921,30 @@ export function App() {
                 </button>
               </div>
             </div>
+          )}
+
+          {updateInfo?.has_update ? (
+            <button
+              type="button"
+              onClick={() => setShowUpdateModal(true)}
+              title={`새 버전 v${updateInfo.latest_version} 업데이트`}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-[#cba6f7]/45 bg-[#cba6f7]/20 px-2.5 py-1 text-[11px] font-semibold text-[#cba6f7] transition hover:bg-[#cba6f7]/30"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">v{updateInfo.latest_version}</span>
+            </button>
+          ) : (
+            !sidebarOpen && (
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={() => void checkForUpdate(true)}
+                title="업데이트 확인"
+                className="shrink-0 cursor-pointer rounded-lg border border-white/10 bg-[#181825] p-1.5 text-[#a6adc8] hover:text-white disabled:opacity-40"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+              </button>
+            )
           )}
         </header>
 
@@ -1015,6 +1124,14 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {showUpdateModal && updateInfo && (
+        <UpdateModal
+          info={updateInfo}
+          onClose={() => setShowUpdateModal(false)}
+          onNotify={showToast}
+        />
       )}
     </div>
   );

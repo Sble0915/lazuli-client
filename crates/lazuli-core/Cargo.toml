@@ -1,12 +1,13 @@
 [package]
 name = "lazuli-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Platform-independent SSH, SFTP, port-forwarding, OSC 777, and embedded IronRDP core for Lazuli Client"
+description = "Platform-independent SSH, SFTP, port-forwarding, OSC 777, embedded IronRDP, and updater core for Lazuli Client"
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+futures-util = "0.3"
 ironrdp-connector = "0.12"
 ironrdp-core = { version = "0.3", features = ["alloc"] }
 ironrdp-displaycontrol = "0.10"
@@ -17,10 +18,13 @@ ironrdp-session = "0.13"
 ironrdp-svc = "0.10"
 ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
 ironrdp-tokio = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "stream"] }
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
 russh-sftp = "2.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 

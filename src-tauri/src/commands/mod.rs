@@ -5,15 +5,19 @@ use lazuli_core::sftp_client::{
     sftp_rename as core_sftp_rename, sftp_upload as core_sftp_upload,
     sftp_upload_bytes as core_sftp_upload_bytes,
 };
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use lazuli_core::updater::download_update_file;
+use lazuli_core::updater::{check_for_update, validate_release_url};
 use lazuli_core::{
     EmbeddedRdpSession, LocalTunnel, RdpConnectConfig, RdpFileOptions, RdpFrameEvent,
-    RdpInputCommand, SftpEntry, SshAuth, SshConfig, SshEvent, SshJumpHop, SshSession,
+    RdpInputCommand, SftpEntry, SshAuth, SshConfig, SshEvent, SshJumpHop, SshSession, UpdateInfo,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -661,4 +665,176 @@ pub async fn rdp_embedded_disconnect(
         active.rdp.close();
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Debug, Clone, Serialize)]
+struct UpdateDownloadProgressPayload {
+    downloaded: u64,
+    total: Option<u64>,
+    percent: Option<u8>,
+}
+
+#[tauri::command]
+pub fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+pub async fn app_check_update() -> Result<UpdateInfo, String> {
+    check_for_update(env!("CARGO_PKG_VERSION"))
+        .await
+        .map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+pub fn app_open_url(app: AppHandle, url: String) -> Result<(), String> {
+    validate_release_url(&url).map_err(|e| format!("{:#}", e))?;
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn app_download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+    expected_sha256: Option<String>,
+) -> Result<String, String> {
+    validate_release_url(&download_url).map_err(|e| format!("{:#}", e))?;
+
+    let safe_name = Path::new(&asset_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("lazuli-client-update")
+        .to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        let dest = std::env::temp_dir()
+            .join("lazuli-client-updates")
+            .join(&safe_name);
+        let app_for_progress = app.clone();
+        let mut last_percent: Option<u8> = None;
+        let mut last_bytes: u64 = 0;
+
+        let saved_path = download_update_file(
+            &download_url,
+            &dest,
+            expected_sha256.as_deref(),
+            move |downloaded, total| {
+                let percent = total
+                    .filter(|t| *t > 0)
+                    .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+                let finished = total.map(|t| downloaded >= t).unwrap_or(false);
+                if percent != last_percent
+                    || downloaded.saturating_sub(last_bytes) >= 131_072
+                    || finished
+                {
+                    last_percent = percent;
+                    last_bytes = downloaded;
+                    let _ = app_for_progress.emit(
+                        "update-download-progress",
+                        UpdateDownloadProgressPayload {
+                            downloaded,
+                            total,
+                            percent,
+                        },
+                    );
+                }
+            },
+        )
+        .await
+        .map_err(|e| format!("{:#}", e))?;
+
+        let is_msi = saved_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("msi"))
+            .unwrap_or(false);
+
+        if is_msi {
+            std::process::Command::new("msiexec")
+                .arg("/i")
+                .arg(&saved_path)
+                .spawn()
+                .map_err(|e| format!("Failed to launch MSI installer: {}", e))?;
+        } else {
+            std::process::Command::new(&saved_path)
+                .spawn()
+                .map_err(|e| format!("Failed to launch update installer: {}", e))?;
+        }
+
+        let app_clone = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            app_clone.exit(0);
+        });
+
+        return Ok("INSTALLER_LAUNCHED".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let base_dir = app
+            .path()
+            .download_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("lazuli-client-updates"));
+        let dest = base_dir.join(&safe_name);
+        let app_for_progress = app.clone();
+        let mut last_percent: Option<u8> = None;
+        let mut last_bytes: u64 = 0;
+
+        let saved_path = download_update_file(
+            &download_url,
+            &dest,
+            expected_sha256.as_deref(),
+            move |downloaded, total| {
+                let percent = total
+                    .filter(|t| *t > 0)
+                    .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+                let finished = total.map(|t| downloaded >= t).unwrap_or(false);
+                if percent != last_percent
+                    || downloaded.saturating_sub(last_bytes) >= 131_072
+                    || finished
+                {
+                    last_percent = percent;
+                    last_bytes = downloaded;
+                    let _ = app_for_progress.emit(
+                        "update-download-progress",
+                        UpdateDownloadProgressPayload {
+                            downloaded,
+                            total,
+                            percent,
+                        },
+                    );
+                }
+            },
+        )
+        .await
+        .map_err(|e| format!("{:#}", e))?;
+
+        let _ = std::process::Command::new("xattr")
+            .args(["-cr"])
+            .arg(&saved_path)
+            .status();
+
+        std::process::Command::new("open")
+            .arg(&saved_path)
+            .spawn()
+            .map_err(|e| format!("Failed to open downloaded DMG: {}", e))?;
+
+        return Ok(format!("DMG_OPENED:{}", saved_path.display()));
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (safe_name, expected_sha256);
+        app.opener()
+            .open_url(&download_url, None::<&str>)
+            .map_err(|e| e.to_string())?;
+        Ok("BROWSER_OPENED".to_string())
+    }
 }
