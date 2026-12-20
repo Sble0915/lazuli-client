@@ -143,6 +143,25 @@ pub async fn sftp_rename(
     Ok(())
 }
 
+const PROGRESS_MIN_BYTES: u64 = 256 * 1024;
+
+fn should_emit_progress(transferred: u64, last_emitted: u64, total: u64) -> bool {
+    if transferred >= total && total > 0 {
+        return true;
+    }
+    if transferred.saturating_sub(last_emitted) >= PROGRESS_MIN_BYTES {
+        return true;
+    }
+    if total > 0 {
+        let prev_pct = (last_emitted.saturating_mul(100)) / total;
+        let curr_pct = (transferred.saturating_mul(100)) / total;
+        if curr_pct > prev_pct {
+            return true;
+        }
+    }
+    false
+}
+
 pub async fn sftp_upload<F>(
     handle: &Arc<Handle<ClientHandler>>,
     local_path: &Path,
@@ -173,6 +192,16 @@ where
 
     let mut buf = vec![0u8; 64 * 1024];
     let mut transferred: u64 = 0;
+    let mut last_emitted: u64 = 0;
+
+    on_progress(SftpTransferProgress {
+        transfer_id: transfer_id.clone(),
+        direction: "upload".to_string(),
+        filename: filename.clone(),
+        transferred: 0,
+        total,
+        done: false,
+    });
 
     loop {
         let n = local_file.read(&mut buf).await?;
@@ -181,14 +210,17 @@ where
         }
         remote_file.write_all(&buf[..n]).await?;
         transferred += n as u64;
-        on_progress(SftpTransferProgress {
-            transfer_id: transfer_id.clone(),
-            direction: "upload".to_string(),
-            filename: filename.clone(),
-            transferred,
-            total,
-            done: false,
-        });
+        if should_emit_progress(transferred, last_emitted, total) {
+            last_emitted = transferred;
+            on_progress(SftpTransferProgress {
+                transfer_id: transfer_id.clone(),
+                direction: "upload".to_string(),
+                filename: filename.clone(),
+                transferred,
+                total,
+                done: false,
+            });
+        }
     }
 
     remote_file.flush().await?;
@@ -227,17 +259,31 @@ where
         .with_context(|| format!("Failed to create remote file: {}", remote_path))?;
 
     let mut transferred: u64 = 0;
+    let mut last_emitted: u64 = 0;
+
+    on_progress(SftpTransferProgress {
+        transfer_id: transfer_id.clone(),
+        direction: "upload".to_string(),
+        filename: filename.clone(),
+        transferred: 0,
+        total,
+        done: false,
+    });
+
     for chunk in data.chunks(64 * 1024) {
         remote_file.write_all(chunk).await?;
         transferred += chunk.len() as u64;
-        on_progress(SftpTransferProgress {
-            transfer_id: transfer_id.clone(),
-            direction: "upload".to_string(),
-            filename: filename.clone(),
-            transferred,
-            total,
-            done: false,
-        });
+        if should_emit_progress(transferred, last_emitted, total) {
+            last_emitted = transferred;
+            on_progress(SftpTransferProgress {
+                transfer_id: transfer_id.clone(),
+                direction: "upload".to_string(),
+                filename: filename.clone(),
+                transferred,
+                total,
+                done: false,
+            });
+        }
     }
 
     remote_file.flush().await?;
@@ -286,6 +332,16 @@ where
 
     let mut buf = vec![0u8; 64 * 1024];
     let mut transferred: u64 = 0;
+    let mut last_emitted: u64 = 0;
+
+    on_progress(SftpTransferProgress {
+        transfer_id: transfer_id.clone(),
+        direction: "download".to_string(),
+        filename: filename.clone(),
+        transferred: 0,
+        total,
+        done: false,
+    });
 
     loop {
         let n = remote_file.read(&mut buf).await?;
@@ -294,14 +350,17 @@ where
         }
         local_file.write_all(&buf[..n]).await?;
         transferred += n as u64;
-        on_progress(SftpTransferProgress {
-            transfer_id: transfer_id.clone(),
-            direction: "download".to_string(),
-            filename: filename.clone(),
-            transferred,
-            total,
-            done: false,
-        });
+        if should_emit_progress(transferred, last_emitted, total) {
+            last_emitted = transferred;
+            on_progress(SftpTransferProgress {
+                transfer_id: transfer_id.clone(),
+                direction: "download".to_string(),
+                filename: filename.clone(),
+                transferred,
+                total,
+                done: false,
+            });
+        }
     }
 
     local_file.flush().await?;
@@ -327,5 +386,21 @@ mod tests {
         assert_eq!(join_remote_path("/", "home"), "/home");
         assert_eq!(join_remote_path("/home/ubuntu/", "test.txt"), "/home/ubuntu/test.txt");
         assert_eq!(join_remote_path("/home/ubuntu", "/sub"), "/home/ubuntu/sub");
+    }
+
+    #[test]
+    fn throttles_progress_events_by_bytes_and_percent() {
+        let hundred_mb = 100 * 1024 * 1024;
+        // Small 64 KiB chunk on a 100 MiB file (< 1% and < 256 KiB) should be throttled
+        assert!(!should_emit_progress(64 * 1024, 0, hundred_mb));
+        // 256 KiB delta should emit
+        assert!(should_emit_progress(256 * 1024, 0, hundred_mb));
+        // >= 1% on a smaller file should emit even under 256 KiB
+        assert!(should_emit_progress(1024, 0, 50 * 1024));
+        // Reaching total should always emit
+        assert!(should_emit_progress(1000, 999, 1000));
+        // Unknown total (0) still throttles by 256 KiB
+        assert!(!should_emit_progress(64 * 1024, 0, 0));
+        assert!(should_emit_progress(256 * 1024, 0, 0));
     }
 }

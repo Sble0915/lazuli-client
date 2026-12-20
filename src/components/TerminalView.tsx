@@ -5,20 +5,43 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { parseOsc777 } from "../utils/osc";
 import { MobileKeyBar } from "./MobileKeyBar";
-import type { OscLazuliEvent } from "../types/protocol";
+import type { AppSettings, OscLazuliEvent } from "../types/protocol";
 
 interface TerminalViewProps {
   sessionId: string;
   visible: boolean;
   showKeyBar: boolean;
+  settings: AppSettings;
   onOscEvent: (event: OscLazuliEvent) => void;
   onSessionClosed: (reason: string) => void;
+}
+
+async function readClipboardText(): Promise<string> {
+  try {
+    return await invoke<string>("clipboard_read_text");
+  } catch {
+    if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+      return await navigator.clipboard.readText().catch(() => "");
+    }
+    return "";
+  }
+}
+
+async function writeClipboardText(text: string): Promise<void> {
+  try {
+    await invoke("clipboard_write_text", { text });
+  } catch {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text).catch(() => {});
+    }
+  }
 }
 
 export const TerminalView: React.FC<TerminalViewProps> = ({
   sessionId,
   visible,
   showKeyBar,
+  settings,
   onOscEvent,
   onSessionClosed,
 }) => {
@@ -27,6 +50,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const termRef = useRef<Terminal | null>(null);
   const onOscRef = useRef(onOscEvent);
   const onClosedRef = useRef(onSessionClosed);
+  const settingsRef = useRef<AppSettings>(settings);
   const [ctrlSticky, setCtrlSticky] = useState(false);
   const [altSticky, setAltSticky] = useState(false);
   const ctrlRef = useRef(false);
@@ -36,6 +60,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   altRef.current = altSticky;
   onOscRef.current = onOscEvent;
   onClosedRef.current = onSessionClosed;
+  settingsRef.current = settings;
 
   const sendToSsh = (raw: string) => {
     invoke("ssh_write", { sessionId, data: raw }).catch(() => {});
@@ -81,6 +106,87 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
     termRef.current = term;
     fitRef.current = fit;
+
+    let suppressCUntilKeyUp = false;
+    term.attachCustomKeyEventHandler((e) => {
+      const ctrlOnly = e.ctrlKey && !e.altKey && !e.metaKey;
+      const isKeyV = e.code === "KeyV" || e.key.toLowerCase() === "v";
+      const isKeyC = e.code === "KeyC" || e.key.toLowerCase() === "c";
+
+      if (ctrlOnly && isKeyV) {
+        if (!e.shiftKey) {
+          e.preventDefault();
+          if (e.type === "keydown") {
+            if (settingsRef.current.cli_ctrl_v_paste) {
+              void readClipboardText().then((text) => {
+                if (text) term.paste(text);
+              });
+            } else {
+              invoke("ssh_write", { sessionId, data: "\x16" }).catch(() => {});
+            }
+          }
+          return false;
+        }
+        e.preventDefault();
+        if (e.type === "keydown") {
+          if (settingsRef.current.cli_ctrl_v_paste) {
+            invoke("ssh_write", { sessionId, data: "\x16" }).catch(() => {});
+          } else {
+            void readClipboardText().then((text) => {
+              if (text) term.paste(text);
+            });
+          }
+        }
+        return false;
+      }
+
+      if (ctrlOnly && isKeyC) {
+        if (!e.shiftKey) {
+          if (e.type === "keyup") {
+            if (suppressCUntilKeyUp) {
+              suppressCUntilKeyUp = false;
+              e.preventDefault();
+              return false;
+            }
+            return true;
+          }
+          if (suppressCUntilKeyUp) {
+            e.preventDefault();
+            return false;
+          }
+          if (settingsRef.current.cli_smart_ctrl_c && term.hasSelection()) {
+            e.preventDefault();
+            if (e.type === "keydown") {
+              const selected = term.getSelection();
+              if (selected) {
+                void writeClipboardText(selected);
+              }
+              term.clearSelection();
+              suppressCUntilKeyUp = true;
+            }
+            return false;
+          }
+          if (e.code === "KeyC" && e.key.toLowerCase() !== "c") {
+            e.preventDefault();
+            if (e.type === "keydown") {
+              invoke("ssh_write", { sessionId, data: "\x03" }).catch(() => {});
+            }
+            return false;
+          }
+          return true;
+        }
+        e.preventDefault();
+        if (e.type === "keydown" && term.hasSelection()) {
+          const selected = term.getSelection();
+          if (selected) {
+            void writeClipboardText(selected);
+          }
+        }
+        return false;
+      }
+
+      return true;
+    });
 
     const oscDisposable = term.parser.registerOscHandler(777, (data) => {
       const parsed = parseOsc777(data);

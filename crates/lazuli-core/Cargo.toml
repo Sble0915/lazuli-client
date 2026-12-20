@@ -1,6 +1,6 @@
 [package]
 name = "lazuli-core"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Platform-independent SSH, SFTP, port-forwarding, OSC 777, embedded IronRDP, and updater core for Lazuli Client"
 

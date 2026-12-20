@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -15,6 +15,12 @@ import {
   Eye,
   EyeOff,
   CheckCircle2,
+  AlertCircle,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Loader2,
+  X,
 } from "lucide-react";
 import type {
   SftpEntry,
@@ -26,6 +32,14 @@ interface SftpBrowserProps {
   sessionId: string;
 }
 
+interface TransferItem extends SftpTransferProgress {
+  status: "queued" | "active" | "done" | "error";
+  error?: string;
+}
+
+const MAX_CONCURRENT_TRANSFERS = 3;
+const AUTO_DISMISS_MS = 4500;
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -33,7 +47,37 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function createTransferId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `xfer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function joinLocalPath(dir: string, filename: string): string {
+  const sep = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
+  const trimmed = dir.replace(/[\\/]+$/, "");
+  return `${trimmed}${sep}${filename}`;
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const count = Math.min(limit, items.length);
+  const runners = Array.from({ length: count }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+}
+
 export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
   const [cwd, setCwd] = useState(".");
   const cwdRef = useRef(".");
   cwdRef.current = cwd;
@@ -41,14 +85,82 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
-  const [transfer, setTransfer] = useState<SftpTransferProgress | null>(null);
+  const [transfers, setTransfers] = useState<TransferItem[]>([]);
+  const [transfersExpanded, setTransfersExpanded] = useState(true);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [deleteTarget, setDeleteTarget] = useState<SftpEntry | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [mkdirOpen, setMkdirOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [isDragging, setIsDragging] = useState(false);
-  const transferTimerRef = useRef<number | null>(null);
+  const transferTimersRef = useRef<Map<string, number>>(new Map());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const clearAutoDismissTimer = useCallback((transferId: string) => {
+    const existing = transferTimersRef.current.get(transferId);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      transferTimersRef.current.delete(transferId);
+    }
+  }, []);
+
+  const removeTransfer = useCallback(
+    (transferId: string) => {
+      clearAutoDismissTimer(transferId);
+      setTransfers((prev) => prev.filter((item) => item.transfer_id !== transferId));
+    },
+    [clearAutoDismissTimer]
+  );
+
+  const scheduleAutoDismiss = useCallback(
+    (transferId: string) => {
+      clearAutoDismissTimer(transferId);
+      const timer = window.setTimeout(() => {
+        transferTimersRef.current.delete(transferId);
+        setTransfers((prev) =>
+          prev.filter(
+            (item) => !(item.transfer_id === transferId && item.status === "done")
+          )
+        );
+      }, AUTO_DISMISS_MS);
+      transferTimersRef.current.set(transferId, timer);
+    },
+    [clearAutoDismissTimer]
+  );
+
+  const clearFinishedTransfers = useCallback(() => {
+    setTransfers((prev) => {
+      for (const item of prev) {
+        if (item.status === "done" || item.status === "error") {
+          clearAutoDismissTimer(item.transfer_id);
+        }
+      }
+      return prev.filter((item) => item.status === "queued" || item.status === "active");
+    });
+  }, [clearAutoDismissTimer]);
+
+  const upsertTransfer = useCallback((item: TransferItem) => {
+    setTransfers((prev) => {
+      const idx = prev.findIndex((t) => t.transfer_id === item.transfer_id);
+      if (idx === -1) return [...prev, item];
+      const next = [...prev];
+      next[idx] = { ...next[idx], ...item };
+      return next;
+    });
+  }, []);
+
+  const patchTransfer = useCallback(
+    (transferId: string, patch: Partial<TransferItem>) => {
+      setTransfers((prev) => {
+        const idx = prev.findIndex((t) => t.transfer_id === transferId);
+        if (idx === -1) return prev;
+        const next = [...prev];
+        next[idx] = { ...next[idx], ...patch };
+        return next;
+      });
+    },
+    []
+  );
 
   const loadDir = useCallback(
     async (targetPath: string) => {
@@ -61,6 +173,7 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
         });
         setCwd(res.path);
         setEntries(res.entries);
+        setSelectedPaths(new Set());
       } catch (err) {
         setError(String(err));
       } finally {
@@ -77,31 +190,58 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     listen<SftpTransferProgress>("sftp-progress", (ev) => {
-      if (transferTimerRef.current !== null) {
-        window.clearTimeout(transferTimerRef.current);
-        transferTimerRef.current = null;
+      const payload = ev.payload;
+      if (payload.session_id && payload.session_id !== sessionId) {
+        return;
       }
-      setTransfer(ev.payload);
-      if (ev.payload.done) {
-        transferTimerRef.current = window.setTimeout(() => {
-          setTransfer(null);
-          transferTimerRef.current = null;
-        }, 1200);
+      setTransfers((prev) => {
+        const idx = prev.findIndex((t) => t.transfer_id === payload.transfer_id);
+        const nextStatus: TransferItem["status"] = payload.done ? "done" : "active";
+        if (idx === -1) {
+          return [
+            ...prev,
+            {
+              ...payload,
+              status: nextStatus,
+            },
+          ];
+        }
+        const existing = prev[idx];
+        const next = [...prev];
+        next[idx] = {
+          ...existing,
+          filename: payload.filename || existing.filename,
+          direction: payload.direction || existing.direction,
+          transferred: payload.transferred,
+          total: payload.total || existing.total,
+          done: payload.done,
+          status: existing.status === "error" && !payload.done ? "error" : nextStatus,
+        };
+        return next;
+      });
+      if (payload.done) {
+        scheduleAutoDismiss(payload.transfer_id);
       }
     }).then((fn) => {
       unlisten = fn;
     });
+
     return () => {
-      if (transferTimerRef.current !== null) {
-        window.clearTimeout(transferTimerRef.current);
-      }
       unlisten?.();
+    };
+  }, [sessionId, scheduleAutoDismiss]);
+
+  useEffect(() => {
+    const timers = transferTimersRef.current;
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
     };
   }, []);
 
   // Native OS file drag-and-drop upload for Windows & macOS
   useEffect(() => {
-    if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) return;
+    if (isMobile) return;
 
     let cancelled = false;
     let unlistenDrop: (() => void) | null = null;
@@ -119,24 +259,54 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
           if (paths.length === 0) return;
 
           setError(null);
+          setTransfersExpanded(true);
           const baseDir = cwdRef.current;
-          const errors: string[] = [];
-          for (const localPath of paths) {
+          const jobs = paths.map((localPath) => {
             const filename = localPath.split(/[\\/]/).pop() || "upload.bin";
             const remotePath =
               baseDir === "/"
                 ? `/${filename}`
                 : `${baseDir.replace(/\/+$/, "")}/${filename}`;
+            const transferId = createTransferId();
+            return { localPath, filename, remotePath, transferId };
+          });
+
+          setTransfers((prev) => [
+            ...prev,
+            ...jobs.map((job) => ({
+              transfer_id: job.transferId,
+              session_id: sessionId,
+              direction: "upload" as const,
+              filename: job.filename,
+              transferred: 0,
+              total: 0,
+              done: false,
+              status: "queued" as const,
+            })),
+          ]);
+
+          const errors: string[] = [];
+          await runWithConcurrency(jobs, MAX_CONCURRENT_TRANSFERS, async (job) => {
+            patchTransfer(job.transferId, { status: "active" });
             try {
               await invoke("sftp_upload", {
                 sessionId,
-                localPath,
-                remotePath,
+                localPath: job.localPath,
+                remotePath: job.remotePath,
+                transferId: job.transferId,
               });
             } catch (err) {
-              errors.push(`${filename}: ${String(err)}`);
+              clearAutoDismissTimer(job.transferId);
+              const errMsg = String(err);
+              patchTransfer(job.transferId, {
+                status: "error",
+                done: false,
+                error: errMsg,
+              });
+              errors.push(`${job.filename}: ${errMsg}`);
             }
-          }
+          });
+
           if (errors.length > 0) {
             setError(`일부 파일 업로드 실패 — ${errors.join(" / ")}`);
           }
@@ -156,7 +326,7 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
       cancelled = true;
       unlistenDrop?.();
     };
-  }, [sessionId, loadDir]);
+  }, [isMobile, sessionId, loadDir, patchTransfer, clearAutoDismissTimer]);
 
   const handleGoUp = () => {
     if (cwd === "/") return;
@@ -181,6 +351,18 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
     setError(null);
     const filename = file.name || "upload.bin";
     const remotePath = cwd === "/" ? `/${filename}` : `${cwd.replace(/\/+$/, "")}/${filename}`;
+    const transferId = createTransferId();
+    setTransfersExpanded(true);
+    upsertTransfer({
+      transfer_id: transferId,
+      session_id: sessionId,
+      direction: "upload",
+      filename,
+      transferred: 0,
+      total: file.size,
+      done: false,
+      status: "active",
+    });
     try {
       const buf = await file.arrayBuffer();
       const dataB64 = arrayBufferToBase64(buf);
@@ -189,16 +371,20 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
         filename,
         remotePath,
         dataB64,
+        transferId,
       });
       loadDir(cwd);
     } catch (err) {
-      setError(String(err));
+      clearAutoDismissTimer(transferId);
+      const errMsg = String(err);
+      patchTransfer(transferId, { status: "error", done: false, error: errMsg });
+      setError(errMsg);
     }
   };
 
   const handleUpload = async () => {
     // On Android/iOS, native file dialog returns SAF content:// URIs which cannot be opened as POSIX paths
-    if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+    if (isMobile) {
       fileInputRef.current?.click();
       return;
     }
@@ -211,29 +397,122 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
     }
     const filename = selected.split(/[\\/]/).pop() || "upload.bin";
     const remotePath = cwd === "/" ? `/${filename}` : `${cwd.replace(/\/+$/, "")}/${filename}`;
+    const transferId = createTransferId();
+    setTransfersExpanded(true);
+    upsertTransfer({
+      transfer_id: transferId,
+      session_id: sessionId,
+      direction: "upload",
+      filename,
+      transferred: 0,
+      total: 0,
+      done: false,
+      status: "active",
+    });
     try {
       await invoke("sftp_upload", {
         sessionId,
         localPath: selected,
         remotePath,
+        transferId,
       });
       loadDir(cwd);
     } catch (err) {
-      setError(String(err));
+      clearAutoDismissTimer(transferId);
+      const errMsg = String(err);
+      patchTransfer(transferId, { status: "error", done: false, error: errMsg });
+      setError(errMsg);
     }
   };
 
   const handleDownload = async (entry: SftpEntry) => {
     const dest = await save({ defaultPath: entry.name });
     if (!dest) return;
+    setError(null);
+    const transferId = createTransferId();
+    setTransfersExpanded(true);
+    upsertTransfer({
+      transfer_id: transferId,
+      session_id: sessionId,
+      direction: "download",
+      filename: entry.name,
+      transferred: 0,
+      total: entry.size,
+      done: false,
+      status: "active",
+    });
     try {
       await invoke("sftp_download", {
         sessionId,
         remotePath: entry.path,
         localPath: dest,
+        transferId,
       });
     } catch (err) {
-      setError(String(err));
+      clearAutoDismissTimer(transferId);
+      const errMsg = String(err);
+      patchTransfer(transferId, { status: "error", done: false, error: errMsg });
+      setError(`${entry.name}: ${errMsg}`);
+    }
+  };
+
+  const handleBatchDownload = async () => {
+    const targets = entries.filter((e) => !e.is_dir && selectedPaths.has(e.path));
+    if (targets.length === 0) return;
+
+    const destDir = await open({ directory: true, multiple: false });
+    if (!destDir || Array.isArray(destDir) || destDir.startsWith("content://")) {
+      return;
+    }
+
+    setError(null);
+    setSelectedPaths(new Set());
+    setTransfersExpanded(true);
+
+    const jobs = targets.map((entry) => ({
+      entry,
+      localPath: joinLocalPath(destDir, entry.name),
+      transferId: createTransferId(),
+    }));
+
+    setTransfers((prev) => [
+      ...prev,
+      ...jobs.map((job) => ({
+        transfer_id: job.transferId,
+        session_id: sessionId,
+        direction: "download" as const,
+        filename: job.entry.name,
+        transferred: 0,
+        total: job.entry.size,
+        done: false,
+        status: "queued" as const,
+      })),
+    ]);
+
+    const errors: string[] = [];
+    await runWithConcurrency(jobs, MAX_CONCURRENT_TRANSFERS, async (job) => {
+      patchTransfer(job.transferId, { status: "active" });
+      try {
+        await invoke("sftp_download", {
+          sessionId,
+          remotePath: job.entry.path,
+          localPath: job.localPath,
+          transferId: job.transferId,
+        });
+      } catch (err) {
+        clearAutoDismissTimer(job.transferId);
+        const errMsg = String(err);
+        patchTransfer(job.transferId, {
+          status: "error",
+          done: false,
+          error: errMsg,
+        });
+        errors.push(`${job.entry.name}: ${errMsg}`);
+      }
+    });
+
+    if (errors.length > 0) {
+      setError(`일부 파일 다운로드 실패 — ${errors.join(" / ")}`);
     }
   };
 
@@ -272,16 +551,77 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
     }
   };
 
-  const visibleEntries = showHidden
-    ? entries
-    : entries.filter((e) => !e.name.startsWith("."));
+  const visibleEntries = useMemo(
+    () => (showHidden ? entries : entries.filter((e) => !e.name.startsWith("."))),
+    [entries, showHidden]
+  );
 
-  const pct =
-    transfer && transfer.done
-      ? 100
-      : transfer && transfer.total > 0
-      ? Math.min(100, Math.round((transfer.transferred / transfer.total) * 100))
-      : 0;
+  const visibleFiles = useMemo(
+    () => visibleEntries.filter((e) => !e.is_dir),
+    [visibleEntries]
+  );
+
+  const selectedFileCount = useMemo(
+    () => entries.filter((e) => !e.is_dir && selectedPaths.has(e.path)).length,
+    [entries, selectedPaths]
+  );
+
+  const allVisibleFilesSelected =
+    visibleFiles.length > 0 &&
+    visibleFiles.every((f) => selectedPaths.has(f.path));
+
+  const toggleSelectFile = (path: string) => {
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) {
+        next.delete(path);
+      } else {
+        next.add(path);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisibleFiles = () => {
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (allVisibleFilesSelected) {
+        for (const f of visibleFiles) next.delete(f.path);
+      } else {
+        for (const f of visibleFiles) next.add(f.path);
+      }
+      return next;
+    });
+  };
+
+  const transferStats = useMemo(() => {
+    let active = 0;
+    let queued = 0;
+    let done = 0;
+    let failed = 0;
+    let totalBytes = 0;
+    let transferredBytes = 0;
+    for (const item of transfers) {
+      if (item.status === "active") active++;
+      else if (item.status === "queued") queued++;
+      else if (item.status === "done") done++;
+      else if (item.status === "error") failed++;
+      if (item.status !== "error" && item.total > 0) {
+        totalBytes += item.total;
+        transferredBytes +=
+          item.status === "done"
+            ? item.total
+            : Math.min(item.transferred, item.total);
+      }
+    }
+    const overallPct =
+      totalBytes > 0
+        ? Math.min(100, Math.round((transferredBytes / totalBytes) * 100))
+        : done > 0 && active === 0 && queued === 0
+        ? 100
+        : 0;
+    return { active, queued, done, failed, overallPct };
+  }, [transfers]);
 
   return (
     <div className="relative flex h-full flex-col bg-[#181825] text-xs text-[#cdd6f4]">
@@ -296,7 +636,7 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
         <button
           onClick={handleGoUp}
           title="상위 폴더"
-          className="rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
+          className="cursor-pointer rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
         >
           <ArrowUp className="h-3.5 w-3.5" />
         </button>
@@ -306,7 +646,7 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
         <button
           onClick={() => setShowHidden((v) => !v)}
           title={showHidden ? "숨김 파일 숨기기" : "숨김 파일 표시"}
-          className="rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
+          className="cursor-pointer rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
         >
           {showHidden ? <Eye className="h-3.5 w-3.5 text-[#cba6f7]" /> : <EyeOff className="h-3.5 w-3.5" />}
         </button>
@@ -316,54 +656,192 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
             setMkdirOpen(true);
           }}
           title="새 폴더"
-          className="rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
+          className="cursor-pointer rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
         >
           <FolderPlus className="h-3.5 w-3.5" />
         </button>
+        {!isMobile && selectedFileCount > 0 && (
+          <button
+            type="button"
+            onClick={() => void handleBatchDownload()}
+            className="flex cursor-pointer items-center gap-1 rounded-lg bg-[#cba6f7]/20 px-2.5 py-1.5 font-medium text-[#cba6f7] hover:bg-[#cba6f7]/30"
+          >
+            <Download className="h-3.5 w-3.5" /> 선택 다운로드 ({selectedFileCount})
+          </button>
+        )}
         <button
           onClick={handleUpload}
-          className="flex items-center gap-1 rounded-lg bg-[#89b4fa]/20 px-2.5 py-1.5 font-medium text-[#89b4fa] hover:bg-[#89b4fa]/30"
+          className="flex cursor-pointer items-center gap-1 rounded-lg bg-[#89b4fa]/20 px-2.5 py-1.5 font-medium text-[#89b4fa] hover:bg-[#89b4fa]/30"
         >
           <Upload className="h-3.5 w-3.5" /> 업로드
         </button>
         <button
           onClick={() => loadDir(cwd)}
           title="새로고침"
-          className="rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
+          className="cursor-pointer rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
         </button>
       </div>
 
-      {/* Transfer Progress Bar */}
-      {transfer && (
-        <div className="border-b border-white/10 bg-[#1e1e2e] px-3 py-2">
-          <div className="mb-1 flex items-center justify-between text-[11px]">
-            <span
-              className={`flex items-center gap-1.5 truncate ${
-                transfer.done ? "text-[#a6e3a1]" : "text-[#cba6f7]"
-              }`}
+      {/* Multi-Transfer Progress Panel */}
+      {transfers.length > 0 && (
+        <div className="border-b border-white/10 bg-[#1e1e2e]">
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+            <button
+              type="button"
+              onClick={() => setTransfersExpanded((v) => !v)}
+              className="flex min-w-0 cursor-pointer items-center gap-2 text-[11px] font-medium text-[#cdd6f4]"
             >
-              {transfer.done && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
-              {transfer.direction === "upload"
-                ? transfer.done
-                  ? "업로드 완료"
-                  : "업로드 중"
-                : transfer.done
-                ? "다운로드 완료"
-                : "다운로드 중"}
-              : {transfer.filename}
-            </span>
-            <span className="font-mono text-[#a6adc8]">{pct}%</span>
+              {transferStats.active > 0 ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#cba6f7]" />
+              ) : transferStats.failed > 0 ? (
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#f38ba8]" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#a6e3a1]" />
+              )}
+              <span className="truncate">
+                전송 목록 ({transfers.length})
+              </span>
+              <div className="hidden items-center gap-1.5 text-[10px] sm:flex">
+                {transferStats.active > 0 && (
+                  <span className="rounded-full bg-[#cba6f7]/15 px-1.5 py-0.5 text-[#cba6f7]">
+                    진행 중 {transferStats.active}
+                  </span>
+                )}
+                {transferStats.queued > 0 && (
+                  <span className="rounded-full bg-[#89b4fa]/15 px-1.5 py-0.5 text-[#89b4fa]">
+                    대기 {transferStats.queued}
+                  </span>
+                )}
+                {transferStats.done > 0 && (
+                  <span className="rounded-full bg-[#a6e3a1]/15 px-1.5 py-0.5 text-[#a6e3a1]">
+                    완료 {transferStats.done}
+                  </span>
+                )}
+                {transferStats.failed > 0 && (
+                  <span className="rounded-full bg-[#f38ba8]/15 px-1.5 py-0.5 text-[#f38ba8]">
+                    실패 {transferStats.failed}
+                  </span>
+                )}
+              </div>
+              {transfersExpanded ? (
+                <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[#7f849c]" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#7f849c]" />
+              )}
+            </button>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="font-mono text-[11px] text-[#a6adc8]">
+                {transferStats.overallPct}%
+              </span>
+              {(transferStats.done > 0 || transferStats.failed > 0) && (
+                <button
+                  type="button"
+                  onClick={clearFinishedTransfers}
+                  className="cursor-pointer rounded-md border border-white/10 px-1.5 py-0.5 text-[10px] text-[#a6adc8] hover:bg-white/5 hover:text-[#cdd6f4]"
+                >
+                  완료 지우기
+                </button>
+              )}
+            </div>
           </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#11111b]">
-            <div
-              className={`h-full rounded-full transition-all ${
-                transfer.done ? "bg-[#a6e3a1]" : "bg-[#cba6f7]"
-              }`}
-              style={{ width: `${pct}%` }}
-            />
-          </div>
+
+          {transfersExpanded && (
+            <div className="max-h-44 divide-y divide-white/5 overflow-y-auto border-t border-white/5 bg-[#181825]/60">
+              {transfers.map((item) => {
+                const itemPct =
+                  item.status === "done"
+                    ? 100
+                    : item.total > 0
+                    ? Math.min(100, Math.round((item.transferred / item.total) * 100))
+                    : 0;
+                const isUpload = item.direction === "upload";
+                const statusColor =
+                  item.status === "done"
+                    ? "text-[#a6e3a1]"
+                    : item.status === "error"
+                    ? "text-[#f38ba8]"
+                    : item.status === "queued"
+                    ? "text-[#89b4fa]"
+                    : "text-[#cba6f7]";
+                const barColor =
+                  item.status === "done"
+                    ? "bg-[#a6e3a1]"
+                    : item.status === "error"
+                    ? "bg-[#f38ba8]"
+                    : item.status === "queued"
+                    ? "bg-[#89b4fa]/60"
+                    : "bg-[#cba6f7]";
+
+                return (
+                  <div key={item.transfer_id} className="px-3 py-1.5">
+                    <div className="mb-1 flex items-center justify-between gap-2 text-[11px]">
+                      <div className={`flex min-w-0 items-center gap-1.5 ${statusColor}`}>
+                        {item.status === "done" ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        ) : item.status === "error" ? (
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        ) : item.status === "queued" ? (
+                          <Clock className="h-3.5 w-3.5 shrink-0" />
+                        ) : (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        )}
+                        {isUpload ? (
+                          <Upload className="h-3 w-3 shrink-0 opacity-75" />
+                        ) : (
+                          <Download className="h-3 w-3 shrink-0 opacity-75" />
+                        )}
+                        <span className="truncate text-[#cdd6f4]" title={item.filename}>
+                          {item.filename}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="font-mono text-[10px] text-[#7f849c]">
+                          {item.status === "error"
+                            ? "실패"
+                            : item.status === "queued"
+                            ? "대기 중"
+                            : item.total > 0
+                            ? `${formatBytes(
+                                item.status === "done" ? item.total : item.transferred
+                              )} / ${formatBytes(item.total)} (${itemPct}%)`
+                            : `${formatBytes(item.transferred)}`}
+                        </span>
+                        {(item.status === "done" || item.status === "error") && (
+                          <button
+                            type="button"
+                            onClick={() => removeTransfer(item.transfer_id)}
+                            title="목록에서 제거"
+                            className="cursor-pointer rounded p-0.5 text-[#7f849c] hover:bg-white/10 hover:text-[#cdd6f4]"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="h-1 w-full overflow-hidden rounded-full bg-[#11111b]">
+                      <div
+                        className={`h-full rounded-full transition-all duration-150 ${barColor}`}
+                        style={{
+                          width: `${
+                            item.status === "active" && item.total === 0
+                              ? 25
+                              : itemPct
+                          }%`,
+                        }}
+                      />
+                    </div>
+                    {item.status === "error" && item.error && (
+                      <div className="mt-1 truncate text-[10px] text-[#f38ba8]" title={item.error}>
+                        {item.error}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -383,56 +861,86 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
           <table className="w-full border-collapse text-left">
             <thead>
               <tr className="border-b border-white/5 text-[11px] text-[#7f849c]">
+                {!isMobile && (
+                  <th className="w-8 px-2 py-1.5 text-center">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleFilesSelected}
+                      disabled={visibleFiles.length === 0}
+                      onChange={toggleSelectAllVisibleFiles}
+                      title="현재 폴더 파일 전체 선택"
+                      className="h-3.5 w-3.5 cursor-pointer accent-[#cba6f7] disabled:opacity-30"
+                    />
+                  </th>
+                )}
                 <th className="px-2 py-1.5 font-medium">이름</th>
                 <th className="w-24 px-2 py-1.5 text-right font-medium">크기</th>
                 <th className="w-24 px-2 py-1.5 text-right font-medium">작업</th>
               </tr>
             </thead>
             <tbody>
-              {visibleEntries.map((entry) => (
-                <tr
-                  key={entry.path}
-                  onDoubleClick={() => entry.is_dir && loadDir(entry.path)}
-                  className="group rounded-lg hover:bg-white/5"
-                >
-                  <td className="px-2 py-1.5">
-                    <button
-                      onClick={() => entry.is_dir && loadDir(entry.path)}
-                      className="flex w-full items-center gap-2 text-left"
-                    >
-                      {entry.is_dir ? (
-                        <Folder className="h-4 w-4 shrink-0 text-[#89b4fa]" />
-                      ) : (
-                        <File className="h-4 w-4 shrink-0 text-[#a6adc8]" />
-                      )}
-                      <span className="truncate">{entry.name}</span>
-                    </button>
-                  </td>
-                  <td className="px-2 py-1.5 text-right font-mono text-[11px] text-[#7f849c]">
-                    {entry.is_dir ? "—" : formatBytes(entry.size)}
-                  </td>
-                  <td className="px-2 py-1.5 text-right">
-                    <div className="flex items-center justify-end gap-1 opacity-75 group-hover:opacity-100">
-                      {!entry.is_dir && (
-                        <button
-                          onClick={() => handleDownload(entry)}
-                          title="다운로드"
-                          className="rounded p-1 text-[#89b4fa] hover:bg-white/10"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+              {visibleEntries.map((entry) => {
+                const isSelected = !entry.is_dir && selectedPaths.has(entry.path);
+                return (
+                  <tr
+                    key={entry.path}
+                    onDoubleClick={() => entry.is_dir && loadDir(entry.path)}
+                    className={`group rounded-lg ${
+                      isSelected ? "bg-[#cba6f7]/10" : "hover:bg-white/5"
+                    }`}
+                  >
+                    {!isMobile && (
+                      <td className="px-2 py-1.5 text-center">
+                        {!entry.is_dir && (
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectFile(entry.path)}
+                            aria-label={`${entry.name} 선택`}
+                            className="h-3.5 w-3.5 cursor-pointer accent-[#cba6f7]"
+                          />
+                        )}
+                      </td>
+                    )}
+                    <td className="px-2 py-1.5">
                       <button
-                        onClick={() => setDeleteTarget(entry)}
-                        title="삭제"
-                        className="rounded p-1 text-[#f38ba8] hover:bg-white/10"
+                        onClick={() => entry.is_dir && loadDir(entry.path)}
+                        className="flex w-full cursor-pointer items-center gap-2 text-left"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {entry.is_dir ? (
+                          <Folder className="h-4 w-4 shrink-0 text-[#89b4fa]" />
+                        ) : (
+                          <File className="h-4 w-4 shrink-0 text-[#a6adc8]" />
+                        )}
+                        <span className="truncate">{entry.name}</span>
                       </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                    <td className="px-2 py-1.5 text-right font-mono text-[11px] text-[#7f849c]">
+                      {entry.is_dir ? "—" : formatBytes(entry.size)}
+                    </td>
+                    <td className="px-2 py-1.5 text-right">
+                      <div className="flex items-center justify-end gap-1 opacity-75 group-hover:opacity-100">
+                        {!entry.is_dir && (
+                          <button
+                            onClick={() => handleDownload(entry)}
+                            title="다운로드"
+                            className="cursor-pointer rounded p-1 text-[#89b4fa] hover:bg-white/10"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        <button
+                          onClick={() => setDeleteTarget(entry)}
+                          title="삭제"
+                          className="cursor-pointer rounded p-1 text-[#f38ba8] hover:bg-white/10"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}

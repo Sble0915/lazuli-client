@@ -69,11 +69,20 @@ pub struct ActiveRdp {
     pub rdp: EmbeddedRdpSession,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub cli_ctrl_v_paste: bool,
+    #[serde(default)]
+    pub cli_smart_ctrl_c: bool,
+}
+
 pub struct AppState {
     pub sessions: Mutex<HashMap<String, ActiveSession>>,
     pub rdp_sessions: Mutex<HashMap<String, ActiveRdp>>,
     pub pending_connects: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     pub hosts_lock: std::sync::Mutex<()>,
+    pub settings_lock: std::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -83,6 +92,7 @@ impl AppState {
             rdp_sessions: Mutex::new(HashMap::new()),
             pending_connects: Mutex::new(HashMap::new()),
             hosts_lock: std::sync::Mutex::new(()),
+            settings_lock: std::sync::Mutex::new(()),
         }
     }
 }
@@ -105,6 +115,33 @@ pub fn save_hosts(path: &PathBuf, hosts: &[HostProfile]) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(hosts).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn settings_store_path(app_config_dir: PathBuf) -> PathBuf {
+    app_config_dir.join("settings.json")
+}
+
+pub fn load_settings(path: &PathBuf) -> AppSettings {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+            return parsed;
+        }
+    }
+    AppSettings::default()
+}
+
+pub fn save_settings(path: &PathBuf, settings: &AppSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     std::fs::write(path, json).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {

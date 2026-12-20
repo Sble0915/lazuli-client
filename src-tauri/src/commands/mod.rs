@@ -19,13 +19,15 @@ use std::path::Path;
 use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::platform;
 use crate::state::{
-    hosts_store_path, load_hosts, save_hosts, ActiveRdp, ActiveSession, AppState, HostProfile,
+    hosts_store_path, load_hosts, load_settings, save_hosts, save_settings, settings_store_path,
+    ActiveRdp, ActiveSession, AppSettings, AppState, HostProfile,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -450,6 +452,13 @@ pub async fn sftp_rename(
         .map_err(|e| format!("{:#}", e))
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SftpProgressEvent {
+    session_id: String,
+    #[serde(flatten)]
+    progress: lazuli_core::SftpTransferProgress,
+}
+
 #[tauri::command]
 pub async fn sftp_upload(
     app: AppHandle,
@@ -457,6 +466,7 @@ pub async fn sftp_upload(
     session_id: String,
     local_path: String,
     remote_path: String,
+    transfer_id: Option<String>,
 ) -> Result<(), String> {
     let handle = {
         let sessions = state.sessions.lock().await;
@@ -465,14 +475,23 @@ pub async fn sftp_upload(
             .ok_or_else(|| "Session not found".to_string())?;
         Arc::clone(&sess.ssh.handle)
     };
-    let transfer_id = Uuid::new_v4().to_string();
+    let transfer_id = transfer_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let sid = session_id.clone();
     core_sftp_upload(
         &handle,
         Path::new(&local_path),
         &remote_path,
         transfer_id,
         |progress| {
-            let _ = app.emit("sftp-progress", progress);
+            let _ = app.emit(
+                "sftp-progress",
+                SftpProgressEvent {
+                    session_id: sid.clone(),
+                    progress,
+                },
+            );
         },
     )
     .await
@@ -487,6 +506,7 @@ pub async fn sftp_upload_bytes(
     filename: String,
     remote_path: String,
     data_b64: String,
+    transfer_id: Option<String>,
 ) -> Result<(), String> {
     let handle = {
         let sessions = state.sessions.lock().await;
@@ -498,7 +518,10 @@ pub async fn sftp_upload_bytes(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_b64.as_bytes())
         .map_err(|e| format!("Invalid upload payload: {}", e))?;
-    let transfer_id = Uuid::new_v4().to_string();
+    let transfer_id = transfer_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let sid = session_id.clone();
     core_sftp_upload_bytes(
         &handle,
         filename,
@@ -506,7 +529,13 @@ pub async fn sftp_upload_bytes(
         &bytes,
         transfer_id,
         |progress| {
-            let _ = app.emit("sftp-progress", progress);
+            let _ = app.emit(
+                "sftp-progress",
+                SftpProgressEvent {
+                    session_id: sid.clone(),
+                    progress,
+                },
+            );
         },
     )
     .await
@@ -520,6 +549,7 @@ pub async fn sftp_download(
     session_id: String,
     remote_path: String,
     local_path: String,
+    transfer_id: Option<String>,
 ) -> Result<(), String> {
     let handle = {
         let sessions = state.sessions.lock().await;
@@ -528,14 +558,23 @@ pub async fn sftp_download(
             .ok_or_else(|| "Session not found".to_string())?;
         Arc::clone(&sess.ssh.handle)
     };
-    let transfer_id = Uuid::new_v4().to_string();
+    let transfer_id = transfer_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let sid = session_id.clone();
     core_sftp_download(
         &handle,
         &remote_path,
         Path::new(&local_path),
         transfer_id,
         |progress| {
-            let _ = app.emit("sftp-progress", progress);
+            let _ = app.emit(
+                "sftp-progress",
+                SftpProgressEvent {
+                    session_id: sid.clone(),
+                    progress,
+                },
+            );
         },
     )
     .await
@@ -1057,4 +1096,36 @@ fi
             .map_err(|e| e.to_string())?;
         Ok("BROWSER_OPENED".to_string())
     }
+}
+
+#[tauri::command]
+pub fn settings_get(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    Ok(load_settings(&settings_store_path(dir)))
+}
+
+#[tauri::command]
+pub fn settings_save(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    let _guard = state.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    save_settings(&settings_store_path(dir), &settings)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn clipboard_read_text(app: AppHandle) -> Result<String, String> {
+    app.clipboard().read_text().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn clipboard_write_text(app: AppHandle, text: String) -> Result<(), String> {
+    app.clipboard().write_text(text).map_err(|e| e.to_string())
 }

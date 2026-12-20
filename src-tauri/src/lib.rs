@@ -7,6 +7,7 @@ use state::AppState;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::new())
@@ -35,6 +36,10 @@ pub fn run() {
             commands::app_check_update,
             commands::app_open_url,
             commands::app_download_and_install_update,
+            commands::settings_get,
+            commands::settings_save,
+            commands::clipboard_read_text,
+            commands::clipboard_write_text,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lazuli Client");

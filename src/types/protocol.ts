@@ -53,6 +53,7 @@ export interface SftpListResponse {
 }
 
 export interface SftpTransferProgress {
+  session_id?: string;
   transfer_id: string;
   direction: "upload" | "download";
   filename: string;
@@ -123,3 +124,13 @@ export interface UpdateDownloadProgress {
   total?: number | null;
   percent?: number | null;
 }
+
+export interface AppSettings {
+  cli_ctrl_v_paste: boolean;
+  cli_smart_ctrl_c: boolean;
+}
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  cli_ctrl_v_paste: false,
+  cli_smart_ctrl_c: false,
+};

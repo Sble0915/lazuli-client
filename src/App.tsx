@@ -18,10 +18,12 @@ import {
   Loader2,
   RefreshCw,
   Download,
+  Settings,
 } from "lucide-react";
 import { HostModal } from "./components/HostModal";
 import { ConnectAuthModal, type JumpHopCredInput } from "./components/ConnectAuthModal";
 import { UpdateModal } from "./components/UpdateModal";
+import { SettingsModal } from "./components/SettingsModal";
 import { TerminalView } from "./components/TerminalView";
 import { SftpBrowser } from "./components/SftpBrowser";
 import { RdpCanvasView } from "./components/RdpCanvasView";
@@ -31,13 +33,15 @@ import {
   resolveJumpChain,
   type ResolvedJumpHop,
 } from "./utils/proxyJump";
-import type {
-  ConnectResponse,
-  HostProfile,
-  OscLazuliEvent,
-  SessionTab,
-  UpdateInfo,
-  ViewMode,
+import {
+  DEFAULT_APP_SETTINGS,
+  type AppSettings,
+  type ConnectResponse,
+  type HostProfile,
+  type OscLazuliEvent,
+  type SessionTab,
+  type UpdateInfo,
+  type ViewMode,
 } from "./types/protocol";
 
 function detectMobileViewport(): boolean {
@@ -87,10 +91,12 @@ export function App() {
   const [deleteConfirmHost, setDeleteConfirmHost] = useState<HostProfile | null>(null);
   const [pendingConnects, setPendingConnects] = useState<PendingConnect[]>([]);
   const [modalAttemptId, setModalAttemptId] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState<string>("0.3.1");
+  const [appVersion, setAppVersion] = useState<string>("0.3.2");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [showUpdateModal, setShowUpdateModal] = useState<boolean>(false);
+  const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const modalAttemptIdRef = useRef<string | null>(null);
@@ -108,6 +114,13 @@ export function App() {
     window.setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
     }, 4000);
+  };
+
+  const handleUpdateSettings = (next: AppSettings) => {
+    setAppSettings(next);
+    invoke<AppSettings>("settings_save", { settings: next }).catch((err) => {
+      showToast(`설정 저장 실패: ${String(err)}`);
+    });
   };
 
   const checkForUpdate = async (manual: boolean) => {
@@ -144,6 +157,12 @@ export function App() {
       .then((loaded) => {
         setHosts(loaded);
         if (loaded.length === 0) setSidebarOpen(true);
+      })
+      .catch(() => {});
+
+    invoke<AppSettings>("settings_get")
+      .then((loaded) => {
+        setAppSettings({ ...DEFAULT_APP_SETTINGS, ...loaded });
       })
       .catch(() => {});
 
@@ -744,37 +763,48 @@ export function App() {
             <span className="font-mono text-[11px] text-[#7f849c]">
               v{appVersion}
             </span>
-            {updateInfo?.has_update ? (
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setShowUpdateModal(true)}
-                  className="flex cursor-pointer items-center gap-1 rounded-lg bg-[#cba6f7]/20 px-2.5 py-1 text-[11px] font-semibold text-[#cba6f7] ring-1 ring-[#cba6f7]/40 transition hover:bg-[#cba6f7]/30"
-                >
-                  <Download className="h-3 w-3" />
-                  <span>v{updateInfo.latest_version} 업데이트</span>
-                </button>
+            <div className="flex items-center gap-1">
+              {updateInfo?.has_update ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowUpdateModal(true)}
+                    className="flex cursor-pointer items-center gap-1 rounded-lg bg-[#cba6f7]/20 px-2 py-1 text-[11px] font-semibold text-[#cba6f7] ring-1 ring-[#cba6f7]/40 transition hover:bg-[#cba6f7]/30"
+                  >
+                    <Download className="h-3 w-3" />
+                    <span>v{updateInfo.latest_version}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={checkingUpdate}
+                    onClick={() => void checkForUpdate(true)}
+                    title="업데이트 다시 확인"
+                    className="cursor-pointer rounded-lg p-1 text-[#a6adc8] hover:bg-white/10 hover:text-white disabled:opacity-40"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
                   disabled={checkingUpdate}
                   onClick={() => void checkForUpdate(true)}
-                  title="업데이트 다시 확인"
-                  className="cursor-pointer rounded-lg p-1 text-[#a6adc8] hover:bg-white/10 hover:text-white disabled:opacity-40"
+                  className="flex cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-[#1e1e2e] px-2.5 py-1 text-[11px] text-[#a6adc8] transition hover:border-[#cba6f7]/40 hover:text-[#cdd6f4] disabled:opacity-50"
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+                  <RefreshCw className={`h-3 w-3 ${checkingUpdate ? "animate-spin" : ""}`} />
+                  <span>{checkingUpdate ? "확인 중..." : "업데이트 확인"}</span>
                 </button>
-              </div>
-            ) : (
+              )}
               <button
                 type="button"
-                disabled={checkingUpdate}
-                onClick={() => void checkForUpdate(true)}
-                className="flex cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-[#1e1e2e] px-2.5 py-1 text-[11px] text-[#a6adc8] transition hover:border-[#cba6f7]/40 hover:text-[#cdd6f4] disabled:opacity-50"
+                onClick={() => setShowSettingsModal(true)}
+                title="옵션 (설정)"
+                aria-label="옵션"
+                className="cursor-pointer rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 text-[#a6adc8] transition hover:border-[#cba6f7]/40 hover:text-[#cdd6f4]"
               >
-                <RefreshCw className={`h-3 w-3 ${checkingUpdate ? "animate-spin" : ""}`} />
-                <span>{checkingUpdate ? "확인 중..." : "업데이트 확인"}</span>
+                <Settings className="h-3.5 w-3.5" />
               </button>
-            )}
+            </div>
           </div>
         </aside>
       )}
@@ -946,6 +976,17 @@ export function App() {
               </button>
             )
           )}
+          {!sidebarOpen && (
+            <button
+              type="button"
+              onClick={() => setShowSettingsModal(true)}
+              title="옵션 (설정)"
+              aria-label="옵션"
+              className="shrink-0 cursor-pointer rounded-lg border border-white/10 bg-[#181825] p-1.5 text-[#a6adc8] hover:text-white"
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+          )}
         </header>
 
         {/* Session Content Area — CLI and Embedded RDP stay mounted across tab switches! */}
@@ -1006,6 +1047,7 @@ export function App() {
                       sessionId={tab.sessionId}
                       visible={isActive && showCli}
                       showKeyBar={showCliKeyBar}
+                      settings={appSettings}
                       onOscEvent={(ev) => handleOscEvent(tab.sessionId, ev)}
                       onSessionClosed={() =>
                         setTabs((prev) =>
@@ -1131,6 +1173,14 @@ export function App() {
           info={updateInfo}
           onClose={() => setShowUpdateModal(false)}
           onNotify={showToast}
+        />
+      )}
+
+      {showSettingsModal && (
+        <SettingsModal
+          settings={appSettings}
+          onUpdate={handleUpdateSettings}
+          onClose={() => setShowSettingsModal(false)}
         />
       )}
     </div>
