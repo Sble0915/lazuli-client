@@ -196,8 +196,8 @@ impl client::Handler for ClientHandler {
 fn make_russh_config() -> Arc<client::Config> {
     Arc::new(client::Config {
         inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 10,
+        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 20,
         ..Default::default()
     })
 }

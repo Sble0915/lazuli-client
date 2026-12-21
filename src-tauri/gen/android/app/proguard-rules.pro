@@ -12,6 +12,15 @@
 #   public *;
 #}
 
+-keepclassmembers class dev.lazuli.client.LazuliAndroidBridge {
+    @android.webkit.JavascriptInterface <methods>;
+    public *;
+}
+
+-keep class dev.lazuli.client.SessionKeepAliveService {
+    *;
+}
+
 # Uncomment this to preserve the line number information for
 # debugging stack traces.
 #-keepattributes SourceFile,LineNumberTable

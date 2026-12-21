@@ -77,6 +77,14 @@ function isAuthError(errText: string): boolean {
   );
 }
 
+declare global {
+  interface Window {
+    LazuliAndroid?: {
+      setActiveSessionCount: (count: number) => void;
+    };
+  }
+}
+
 export function App() {
   const [hosts, setHosts] = useState<HostProfile[]>([]);
   const [tabs, setTabs] = useState<SessionTab[]>([]);
@@ -91,7 +99,7 @@ export function App() {
   const [deleteConfirmHost, setDeleteConfirmHost] = useState<HostProfile | null>(null);
   const [pendingConnects, setPendingConnects] = useState<PendingConnect[]>([]);
   const [modalAttemptId, setModalAttemptId] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState<string>("0.3.2");
+  const [appVersion, setAppVersion] = useState<string>("0.3.3");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [showUpdateModal, setShowUpdateModal] = useState<boolean>(false);
@@ -108,6 +116,17 @@ export function App() {
 
   hostsRef.current = hosts;
   authPromptHostRef.current = authPromptHost;
+
+  const activeAndroidKeepAliveCount =
+    tabs.filter((t) => t.connected).length + pendingConnects.length;
+
+  useEffect(() => {
+    try {
+      window.LazuliAndroid?.setActiveSessionCount(activeAndroidKeepAliveCount);
+    } catch {
+      // Ignore outside Android WebView
+    }
+  }, [activeAndroidKeepAliveCount]);
 
   const showToast = (msg: string) => {
     setToast(msg);
