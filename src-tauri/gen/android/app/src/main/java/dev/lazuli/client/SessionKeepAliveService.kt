@@ -122,7 +122,7 @@ class SessionKeepAliveService : Service() {
         val channel = NotificationChannel(
           CHANNEL_ID,
           "SSH 세션 연결 유지",
-          NotificationManager.IMPORTANCE_LOW
+          NotificationManager.IMPORTANCE_MIN
         ).apply {
           description = "앱 전환 또는 파일 선택 중에도 SSH/SFTP/RDP 연결이 끊어지지 않도록 유지합니다."
           setShowBadge(false)
@@ -156,7 +156,7 @@ class SessionKeepAliveService : Service() {
       .setOngoing(true)
       .setSilent(true)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
-      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setPriority(NotificationCompat.PRIORITY_MIN)
       .setContentIntent(contentIntent)
       .build()
   }
