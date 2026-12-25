@@ -99,7 +99,7 @@ export function App() {
   const [deleteConfirmHost, setDeleteConfirmHost] = useState<HostProfile | null>(null);
   const [pendingConnects, setPendingConnects] = useState<PendingConnect[]>([]);
   const [modalAttemptId, setModalAttemptId] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState<string>("0.3.3");
+  const [appVersion, setAppVersion] = useState<string>("0.3.4");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [showUpdateModal, setShowUpdateModal] = useState<boolean>(false);
@@ -422,6 +422,7 @@ export function App() {
         viewMode: "cli",
         connected: true,
         rdpLaunched: false,
+        sftpLaunched: false,
         rdpConnectTrigger: 0,
         activeApp: null,
       };
@@ -564,12 +565,14 @@ export function App() {
       prev.map((t) => {
         if (t.sessionId !== sessionId) return t;
         const needsRdp = viewMode === "rdp" || viewMode === "split_rdp";
+        const needsSftp = viewMode === "sftp" || viewMode === "split_sftp";
         const trigger =
           needsRdp && !t.rdpLaunched ? t.rdpConnectTrigger + 1 : t.rdpConnectTrigger;
         return {
           ...t,
           viewMode,
           rdpLaunched: t.rdpLaunched || needsRdp,
+          sftpLaunched: t.sftpLaunched || needsSftp,
           rdpConnectTrigger: trigger,
         };
       })
@@ -1103,14 +1106,17 @@ export function App() {
                     </div>
                   )}
 
-                  {/* SFTP File Browser Pane */}
-                  {showSftp && (
+                  {/* SFTP File Browser Pane (stays mounted once opened so cwd & transfers persist across view/tab switches) */}
+                  {tab.sftpLaunched && (
                     <div
                       className={`h-full min-w-0 ${
                         isSplit ? "w-7/12" : "w-full"
-                      }`}
+                      } ${showSftp ? "" : "hidden"}`}
                     >
-                      <SftpBrowser sessionId={tab.sessionId} />
+                      <SftpBrowser
+                        sessionId={tab.sessionId}
+                        visible={isActive && showSftp}
+                      />
                     </div>
                   )}
                 </div>

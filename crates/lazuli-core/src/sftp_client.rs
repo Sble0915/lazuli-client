@@ -51,9 +51,43 @@ pub fn join_remote_path(base: &str, name: &str) -> String {
     }
 }
 
+fn needs_home_expansion(input: &str) -> bool {
+    let t = input.trim();
+    t.is_empty() || t == "~" || t.starts_with("~/")
+}
+
+fn expand_tilde_path(input: &str, home_dir: &str) -> String {
+    let t = input.trim();
+    let home = if home_dir.is_empty() { "/" } else { home_dir };
+    if t.is_empty() || t == "~" {
+        return home.to_string();
+    }
+    if let Some(rest) = t.strip_prefix("~/") {
+        let rest = rest.trim_start_matches('/');
+        if rest.is_empty() {
+            return home.to_string();
+        }
+        return join_remote_path(home, rest);
+    }
+    t.to_string()
+}
+
 pub async fn sftp_canonicalize(handle: &Arc<Handle<ClientHandler>>, path: &str) -> Result<String> {
     let sftp = open_sftp(handle).await?;
-    let resolved = sftp.canonicalize(path).await.unwrap_or_else(|_| path.to_string());
+    let trimmed = path.trim();
+    let target = if needs_home_expansion(trimmed) {
+        let home = sftp
+            .canonicalize(".")
+            .await
+            .context("Failed to resolve remote home directory")?;
+        expand_tilde_path(trimmed, &home)
+    } else {
+        trimmed.to_string()
+    };
+    let resolved = sftp
+        .canonicalize(&target)
+        .await
+        .unwrap_or_else(|_| target.clone());
     let _ = sftp.close().await;
     Ok(resolved)
 }
@@ -63,10 +97,20 @@ pub async fn sftp_list_dir(
     path: &str,
 ) -> Result<(String, Vec<SftpEntry>)> {
     let sftp = open_sftp(handle).await?;
+    let trimmed = path.trim();
+    let target = if needs_home_expansion(trimmed) {
+        let home = sftp
+            .canonicalize(".")
+            .await
+            .context("Failed to resolve remote home directory")?;
+        expand_tilde_path(trimmed, &home)
+    } else {
+        trimmed.to_string()
+    };
     let resolved = sftp
-        .canonicalize(path)
+        .canonicalize(&target)
         .await
-        .unwrap_or_else(|_| if path.is_empty() { "/".to_string() } else { path.to_string() });
+        .unwrap_or_else(|_| target.clone());
 
     let read_dir = sftp
         .read_dir(&resolved)
@@ -386,6 +430,35 @@ mod tests {
         assert_eq!(join_remote_path("/", "home"), "/home");
         assert_eq!(join_remote_path("/home/ubuntu/", "test.txt"), "/home/ubuntu/test.txt");
         assert_eq!(join_remote_path("/home/ubuntu", "/sub"), "/home/ubuntu/sub");
+    }
+
+    #[test]
+    fn detects_paths_needing_home_expansion() {
+        assert!(needs_home_expansion(""));
+        assert!(needs_home_expansion("   "));
+        assert!(needs_home_expansion("~"));
+        assert!(needs_home_expansion("~/"));
+        assert!(needs_home_expansion("~/docs"));
+        assert!(!needs_home_expansion("."));
+        assert!(!needs_home_expansion("/"));
+        assert!(!needs_home_expansion("/var/log"));
+        assert!(!needs_home_expansion("sub"));
+        assert!(!needs_home_expansion("~other/dir"));
+    }
+
+    #[test]
+    fn expands_tilde_paths_against_home() {
+        assert_eq!(expand_tilde_path("", "/home/ubuntu"), "/home/ubuntu");
+        assert_eq!(expand_tilde_path("~", "/home/ubuntu"), "/home/ubuntu");
+        assert_eq!(expand_tilde_path("~/", "/home/ubuntu"), "/home/ubuntu");
+        assert_eq!(expand_tilde_path("~///", "/home/ubuntu"), "/home/ubuntu");
+        assert_eq!(
+            expand_tilde_path("~/projects/lazuli", "/home/ubuntu"),
+            "/home/ubuntu/projects/lazuli"
+        );
+        assert_eq!(expand_tilde_path("~/sub", "/"), "/sub");
+        assert_eq!(expand_tilde_path("/var/log", "/home/ubuntu"), "/var/log");
+        assert_eq!(expand_tilde_path("~other/dir", "/home/ubuntu"), "~other/dir");
     }
 
     #[test]

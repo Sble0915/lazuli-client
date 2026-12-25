@@ -73,6 +73,7 @@ export interface SessionTab {
   viewMode: ViewMode;
   connected: boolean;
   rdpLaunched: boolean;
+  sftpLaunched: boolean;
   rdpConnectTrigger: number;
   activeApp?: string | null;
 }

@@ -12,6 +12,8 @@ import {
   FolderPlus,
   Trash2,
   ArrowUp,
+  Home,
+  CornerDownLeft,
   Eye,
   EyeOff,
   CheckCircle2,
@@ -30,6 +32,7 @@ import type {
 
 interface SftpBrowserProps {
   sessionId: string;
+  visible: boolean;
 }
 
 interface TransferItem extends SftpTransferProgress {
@@ -60,6 +63,20 @@ function joinLocalPath(dir: string, filename: string): string {
   return `${trimmed}${sep}${filename}`;
 }
 
+function resolveInputPath(raw: string, currentCwd: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return currentCwd;
+  if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("/")) {
+    return trimmed;
+  }
+  if (currentCwd.startsWith("/")) {
+    return currentCwd === "/"
+      ? `/${trimmed}`
+      : `${currentCwd.replace(/\/+$/, "")}/${trimmed}`;
+  }
+  return trimmed;
+}
+
 async function runWithConcurrency<T>(
   items: T[],
   limit: number,
@@ -76,11 +93,16 @@ async function runWithConcurrency<T>(
   await Promise.all(runners);
 }
 
-export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
+export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId, visible }) => {
   const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
   const [cwd, setCwd] = useState(".");
+  const [pathInput, setPathInput] = useState(".");
   const cwdRef = useRef(".");
   cwdRef.current = cwd;
+  const pathInputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef(0);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const [entries, setEntries] = useState<SftpEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -163,7 +185,8 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
   );
 
   const loadDir = useCallback(
-    async (targetPath: string) => {
+    async (targetPath: string): Promise<boolean> => {
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -171,20 +194,28 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
           sessionId,
           path: targetPath,
         });
+        if (seq !== loadSeqRef.current) return false;
         setCwd(res.path);
+        setPathInput(res.path);
         setEntries(res.entries);
         setSelectedPaths(new Set());
+        return true;
       } catch (err) {
-        setError(String(err));
+        if (seq === loadSeqRef.current) {
+          setError(String(err));
+        }
+        return false;
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [sessionId]
   );
 
   useEffect(() => {
-    loadDir(".");
+    void loadDir(".");
   }, [loadDir]);
 
   useEffect(() => {
@@ -241,13 +272,17 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
 
   // Native OS file drag-and-drop upload for Windows & macOS
   useEffect(() => {
-    if (isMobile) return;
+    if (isMobile || !visible) {
+      setIsDragging(false);
+      return;
+    }
 
     let cancelled = false;
     let unlistenDrop: (() => void) | null = null;
 
     getCurrentWebview()
       .onDragDropEvent(async (event) => {
+        if (!visibleRef.current) return;
         const payload = event.payload;
         if (payload.type === "enter" || payload.type === "over") {
           setIsDragging(true);
@@ -310,7 +345,9 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
           if (errors.length > 0) {
             setError(`일부 파일 업로드 실패 — ${errors.join(" / ")}`);
           }
-          loadDir(baseDir);
+          if (cwdRef.current === baseDir) {
+            void loadDir(baseDir);
+          }
         }
       })
       .then((fn) => {
@@ -326,12 +363,26 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
       cancelled = true;
       unlistenDrop?.();
     };
-  }, [isMobile, sessionId, loadDir, patchTransfer, clearAutoDismissTimer]);
+  }, [isMobile, visible, sessionId, loadDir, patchTransfer, clearAutoDismissTimer]);
 
   const handleGoUp = () => {
     if (cwd === "/") return;
     const parent = cwd.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
-    loadDir(parent);
+    void loadDir(parent);
+  };
+
+  const handleNavigateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = pathInput.trim();
+    if (!trimmed) {
+      setPathInput(cwd);
+      return;
+    }
+    const targetPath = resolveInputPath(trimmed, cwd);
+    const ok = await loadDir(targetPath);
+    if (ok) {
+      pathInputRef.current?.blur();
+    }
   };
 
   const arrayBufferToBase64 = (buf: ArrayBuffer): string => {
@@ -350,7 +401,9 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
     if (!file) return;
     setError(null);
     const filename = file.name || "upload.bin";
-    const remotePath = cwd === "/" ? `/${filename}` : `${cwd.replace(/\/+$/, "")}/${filename}`;
+    const uploadDir = cwdRef.current;
+    const remotePath =
+      uploadDir === "/" ? `/${filename}` : `${uploadDir.replace(/\/+$/, "")}/${filename}`;
     const transferId = createTransferId();
     setTransfersExpanded(true);
     upsertTransfer({
@@ -373,7 +426,9 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
         dataB64,
         transferId,
       });
-      loadDir(cwd);
+      if (cwdRef.current === uploadDir) {
+        void loadDir(uploadDir);
+      }
     } catch (err) {
       clearAutoDismissTimer(transferId);
       const errMsg = String(err);
@@ -396,7 +451,9 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
       return;
     }
     const filename = selected.split(/[\\/]/).pop() || "upload.bin";
-    const remotePath = cwd === "/" ? `/${filename}` : `${cwd.replace(/\/+$/, "")}/${filename}`;
+    const uploadDir = cwdRef.current;
+    const remotePath =
+      uploadDir === "/" ? `/${filename}` : `${uploadDir.replace(/\/+$/, "")}/${filename}`;
     const transferId = createTransferId();
     setTransfersExpanded(true);
     upsertTransfer({
@@ -416,7 +473,9 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
         remotePath,
         transferId,
       });
-      loadDir(cwd);
+      if (cwdRef.current === uploadDir) {
+        void loadDir(uploadDir);
+      }
     } catch (err) {
       clearAutoDismissTimer(transferId);
       const errMsg = String(err);
@@ -634,15 +693,56 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId }) => {
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-1.5 border-b border-white/10 bg-[#11111b]/80 px-3 py-2">
         <button
+          type="button"
           onClick={handleGoUp}
           title="상위 폴더"
           className="cursor-pointer rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
         >
           <ArrowUp className="h-3.5 w-3.5" />
         </button>
-        <div className="min-w-0 flex-1 truncate rounded-lg border border-white/10 bg-[#181825] px-2.5 py-1.5 font-mono text-[11px] text-[#bac2de]">
-          {cwd}
-        </div>
+        <button
+          type="button"
+          onClick={() => void loadDir(".")}
+          title="홈 디렉터리 (~)"
+          aria-label="홈 디렉터리"
+          className="cursor-pointer rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
+        >
+          <Home className="h-3.5 w-3.5" />
+        </button>
+        <form
+          onSubmit={(e) => void handleNavigateSubmit(e)}
+          className="flex min-w-[140px] flex-1 items-center gap-1"
+        >
+          <input
+            ref={pathInputRef}
+            type="text"
+            value={pathInput}
+            onChange={(e) => setPathInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setPathInput(cwd);
+                e.currentTarget.blur();
+              }
+            }}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            autoComplete="off"
+            aria-label="원격 경로 입력"
+            placeholder="/경로 또는 ~/폴더"
+            className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#181825] px-2.5 py-1.5 font-mono text-[11px] text-[#cdd6f4] outline-none transition placeholder:text-[#6c7086] focus:border-[#cba6f7]/70 focus:bg-[#11111b]"
+          />
+          <button
+            type="submit"
+            disabled={loading}
+            title="입력한 경로로 이동 (Enter)"
+            aria-label="경로 이동"
+            className="shrink-0 cursor-pointer rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 text-[#a6adc8] hover:border-[#cba6f7]/50 hover:text-[#cdd6f4] disabled:opacity-40"
+          >
+            <CornerDownLeft className="h-3.5 w-3.5" />
+          </button>
+        </form>
         <button
           onClick={() => setShowHidden((v) => !v)}
           title={showHidden ? "숨김 파일 숨기기" : "숨김 파일 표시"}
