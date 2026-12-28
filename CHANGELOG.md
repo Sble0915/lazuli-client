@@ -2,6 +2,9 @@
 
 Lazuli Client의 주요 업데이트 내역입니다. 릴리즈 빌드 시 현재 버전 섹션이 GitHub Release 본문과 앱 내 업데이트 안내 창(`latest.json`)에 자동으로 반영됩니다.
 
+## v0.3.7
+- **Android SFTP 파일 다운로드 오류 수정**: Android 파일 저장 시 반환되는 SAF `content://` URI에 스트리밍으로 직접 기록하도록 네이티브 Android `ContentResolver` 저장 브리지를 추가해 `No such file or directory (os error 2)` 오류를 해결했습니다.
+
 ## v0.3.6
 - **업데이트 배포 저장소 통합**: 런처 자동 업데이트 확인 경로를 공개 본 저장소(`Sble0915/lazuli-client`)로 전환했습니다. *(기존 설치 사용자의 원활한 전환을 위해 이번 버전은 기존 릴리즈 저장소에도 함께 배포됩니다.)*
 - **SFTP 숨김 파일 표시 상태 기억**: SFTP 툴바에서 숨김 파일 표시를 켜거나 끄면 설정 파일에 자동 저장되어 새 세션·재접속·앱 재실행 후에도 유지됩니다.

@@ -95,6 +95,43 @@ async function runWithConcurrency<T>(
   await Promise.all(runners);
 }
 
+const pendingAndroidCopies = new Map<
+  string,
+  { resolve: () => void; reject: (err: Error) => void }
+>();
+
+function copyTempFileToAndroidContentUri(
+  tempPath: string,
+  contentUri: string
+): Promise<void> {
+  const bridge = window.LazuliAndroid;
+  if (!bridge?.copyFileToContentUri) {
+    return Promise.reject(
+      new Error("Android 파일 저장 브리지를 사용할 수 없습니다.")
+    );
+  }
+  const callbackId = createTransferId();
+  window.__lazuliAndroidCopyCallback = (id, ok, errorMessage) => {
+    const entry = pendingAndroidCopies.get(id);
+    if (!entry) return;
+    pendingAndroidCopies.delete(id);
+    if (ok) {
+      entry.resolve();
+    } else {
+      entry.reject(new Error(errorMessage || "Android 파일 저장 실패"));
+    }
+  };
+  return new Promise<void>((resolve, reject) => {
+    pendingAndroidCopies.set(callbackId, { resolve, reject });
+    try {
+      bridge.copyFileToContentUri!(tempPath, contentUri, callbackId);
+    } catch (err) {
+      pendingAndroidCopies.delete(callbackId);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
 export const SftpBrowser: React.FC<SftpBrowserProps> = ({
   sessionId,
   visible,
@@ -188,6 +225,26 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
       });
     },
     []
+  );
+
+  const markTransferDone = useCallback(
+    (transferId: string) => {
+      setTransfers((prev) => {
+        const idx = prev.findIndex((t) => t.transfer_id === transferId);
+        if (idx === -1) return prev;
+        const existing = prev[idx];
+        const next = [...prev];
+        next[idx] = {
+          ...existing,
+          status: "done",
+          done: true,
+          transferred: existing.total > 0 ? existing.total : existing.transferred,
+        };
+        return next;
+      });
+      scheduleAutoDismiss(transferId);
+    },
+    [scheduleAutoDismiss]
   );
 
   const loadDir = useCallback(
@@ -507,12 +564,22 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({
       status: "active",
     });
     try {
-      await invoke("sftp_download", {
-        sessionId,
-        remotePath: entry.path,
-        localPath: dest,
-        transferId,
-      });
+      if (dest.startsWith("content://")) {
+        const tempPath = await invoke<string>("sftp_download_to_temp", {
+          sessionId,
+          remotePath: entry.path,
+          transferId,
+        });
+        await copyTempFileToAndroidContentUri(tempPath, dest);
+        markTransferDone(transferId);
+      } else {
+        await invoke("sftp_download", {
+          sessionId,
+          remotePath: entry.path,
+          localPath: dest,
+          transferId,
+        });
+      }
     } catch (err) {
       clearAutoDismissTimer(transferId);
       const errMsg = String(err);

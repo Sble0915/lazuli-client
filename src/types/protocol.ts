@@ -137,3 +137,21 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   cli_smart_ctrl_c: false,
   sftp_show_hidden: false,
 };
+
+declare global {
+  interface Window {
+    LazuliAndroid?: {
+      setActiveSessionCount: (count: number) => void;
+      copyFileToContentUri?: (
+        tempPath: string,
+        contentUri: string,
+        callbackId: string
+      ) => void;
+    };
+    __lazuliAndroidCopyCallback?: (
+      callbackId: string,
+      ok: boolean,
+      errorMessage: string
+    ) => void;
+  }
+}

@@ -28,6 +28,7 @@ pub fn run() {
             commands::sftp_upload,
             commands::sftp_upload_bytes,
             commands::sftp_download,
+            commands::sftp_download_to_temp,
             commands::rdp_launch,
             commands::rdp_embedded_connect,
             commands::rdp_embedded_input,

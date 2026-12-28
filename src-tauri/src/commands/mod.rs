@@ -582,6 +582,71 @@ pub async fn sftp_download(
 }
 
 #[tauri::command]
+pub async fn sftp_download_to_temp(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    remote_path: String,
+    transfer_id: Option<String>,
+) -> Result<String, String> {
+    let handle = {
+        let sessions = state.sessions.lock().await;
+        let sess = sessions
+            .get(&session_id)
+            .ok_or_else(|| "Session not found".to_string())?;
+        Arc::clone(&sess.ssh.handle)
+    };
+    let transfer_id = transfer_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let temp_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("sftp-downloads");
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Failed to create temp download dir: {}", e))?;
+
+    let safe_id: String = transfer_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    let safe_prefix = if safe_id.is_empty() {
+        "xfer"
+    } else {
+        safe_id.as_str()
+    };
+    let temp_path = temp_dir.join(format!("{}-{}.tmp", safe_prefix, Uuid::new_v4()));
+
+    let sid = session_id.clone();
+    let res = core_sftp_download(
+        &handle,
+        &remote_path,
+        &temp_path,
+        transfer_id,
+        |mut progress| {
+            progress.done = false;
+            let _ = app.emit(
+                "sftp-progress",
+                SftpProgressEvent {
+                    session_id: sid.clone(),
+                    progress,
+                },
+            );
+        },
+    )
+    .await;
+
+    if let Err(e) = res {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(format!("{:#}", e));
+    }
+
+    Ok(temp_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 pub async fn rdp_launch(
     state: State<'_, AppState>,
     session_id: String,
