@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::Duration;
 
-pub const DEFAULT_RELEASE_REPO: &str = "Sble0915/lazuli-client-releases";
+pub const DEFAULT_RELEASE_REPO: &str = "Sble0915/lazuli-client";
 pub const DEFAULT_MANIFEST_URL: &str =
-    "https://github.com/Sble0915/lazuli-client-releases/releases/latest/download/latest.json";
+    "https://github.com/Sble0915/lazuli-client/releases/latest/download/latest.json";
 pub const DEFAULT_GITHUB_API_LATEST_URL: &str =
-    "https://api.github.com/repos/Sble0915/lazuli-client-releases/releases/latest";
+    "https://api.github.com/repos/Sble0915/lazuli-client/releases/latest";
 pub const DEFAULT_RELEASES_PAGE_URL: &str =
-    "https://github.com/Sble0915/lazuli-client-releases/releases/latest";
+    "https://github.com/Sble0915/lazuli-client/releases/latest";
 
 const ALLOWED_RELEASE_HOSTS: &[&str] = &[
     "github.com",
@@ -508,17 +508,17 @@ mod tests {
             "release_name": "Lazuli Client v0.4.0",
             "notes": "Bug fixes and improvements",
             "pub_date": "2026-12-20T00:00:00Z",
-            "release_url": "https://github.com/Sble0915/lazuli-client-releases/releases/tag/v0.4.0",
+            "release_url": "https://github.com/Sble0915/lazuli-client/releases/tag/v0.4.0",
             "platforms": {
                 "windows-x86_64": {
                     "name": "Lazuli.Client_0.4.0_x64-setup.exe",
-                    "url": "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.4.0/Lazuli.Client_0.4.0_x64-setup.exe",
+                    "url": "https://github.com/Sble0915/lazuli-client/releases/download/v0.4.0/Lazuli.Client_0.4.0_x64-setup.exe",
                     "sha256": "abc123",
                     "size": 5200000
                 },
                 "macos-aarch64": {
                     "name": "Lazuli.Client_0.4.0_aarch64.dmg",
-                    "url": "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.4.0/Lazuli.Client_0.4.0_aarch64.dmg",
+                    "url": "https://github.com/Sble0915/lazuli-client/releases/download/v0.4.0/Lazuli.Client_0.4.0_aarch64.dmg",
                     "size": 7900000
                 }
             }
@@ -541,22 +541,22 @@ mod tests {
             tag_name: "v0.5.0".to_string(),
             name: Some("Lazuli Client v0.5.0".to_string()),
             body: Some("Release body".to_string()),
-            html_url: Some("https://github.com/Sble0915/lazuli-client-releases/releases/tag/v0.5.0".to_string()),
+            html_url: Some("https://github.com/Sble0915/lazuli-client/releases/tag/v0.5.0".to_string()),
             published_at: Some("2026-12-21T00:00:00Z".to_string()),
             assets: vec![
                 GithubReleaseAsset {
                     name: "lazuli-client.exe".to_string(),
-                    browser_download_url: "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.5.0/lazuli-client.exe".to_string(),
+                    browser_download_url: "https://github.com/Sble0915/lazuli-client/releases/download/v0.5.0/lazuli-client.exe".to_string(),
                     size: Some(22000000),
                 },
                 GithubReleaseAsset {
                     name: "Lazuli.Client_0.5.0_x64-setup.exe".to_string(),
-                    browser_download_url: "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.5.0/Lazuli.Client_0.5.0_x64-setup.exe".to_string(),
+                    browser_download_url: "https://github.com/Sble0915/lazuli-client/releases/download/v0.5.0/Lazuli.Client_0.5.0_x64-setup.exe".to_string(),
                     size: Some(5300000),
                 },
                 GithubReleaseAsset {
                     name: "lazuli-client-android-arm64.apk".to_string(),
-                    browser_download_url: "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.5.0/lazuli-client-android-arm64.apk".to_string(),
+                    browser_download_url: "https://github.com/Sble0915/lazuli-client/releases/download/v0.5.0/lazuli-client-android-arm64.apk".to_string(),
                     size: Some(28000000),
                 },
             ],
@@ -573,10 +573,10 @@ mod tests {
 
     #[test]
     fn rejects_untrusted_download_urls() {
-        assert!(validate_release_url("https://github.com/Sble0915/lazuli-client-releases/releases/latest").is_ok());
+        assert!(validate_release_url("https://github.com/Sble0915/lazuli-client/releases/latest").is_ok());
         assert!(validate_release_url("https://objects.githubusercontent.com/some/file.exe").is_ok());
         assert!(validate_release_url("https://release-assets.githubusercontent.com/some/file.dmg").is_ok());
-        assert!(validate_release_url("http://github.com/Sble0915/lazuli-client-releases/releases/latest").is_err());
+        assert!(validate_release_url("http://github.com/Sble0915/lazuli-client/releases/latest").is_err());
         assert!(validate_release_url("https://evil.example.com/payload.exe").is_err());
     }
 
@@ -587,12 +587,12 @@ mod tests {
             "platforms": {
                 "windows-x86_64": {
                     "name": "Lazuli.Client_0.4.0_x64-setup.exe",
-                    "url": "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.4.0/Lazuli.Client_0.4.0_x64-setup.exe",
+                    "url": "https://github.com/Sble0915/lazuli-client/releases/download/v0.4.0/Lazuli.Client_0.4.0_x64-setup.exe",
                     "sha256": "setup-hash"
                 },
                 "windows-x86_64-portable": {
                     "name": "lazuli-client.exe",
-                    "url": "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.4.0/lazuli-client.exe",
+                    "url": "https://github.com/Sble0915/lazuli-client/releases/download/v0.4.0/lazuli-client.exe",
                     "sha256": "portable-hash"
                 }
             }
@@ -608,7 +608,7 @@ mod tests {
             "platforms": {
                 "windows-x86_64": {
                     "name": "Lazuli.Client_0.4.0_x64-setup.exe",
-                    "url": "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.4.0/Lazuli.Client_0.4.0_x64-setup.exe"
+                    "url": "https://github.com/Sble0915/lazuli-client/releases/download/v0.4.0/Lazuli.Client_0.4.0_x64-setup.exe"
                 }
             }
         }"#;
@@ -625,12 +625,12 @@ mod tests {
             assets: vec![
                 GithubReleaseAsset {
                     name: "Lazuli.Client_0.5.0_x64-setup.exe".to_string(),
-                    browser_download_url: "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.5.0/Lazuli.Client_0.5.0_x64-setup.exe".to_string(),
+                    browser_download_url: "https://github.com/Sble0915/lazuli-client/releases/download/v0.5.0/Lazuli.Client_0.5.0_x64-setup.exe".to_string(),
                     size: None,
                 },
                 GithubReleaseAsset {
                     name: "lazuli-client.exe".to_string(),
-                    browser_download_url: "https://github.com/Sble0915/lazuli-client-releases/releases/download/v0.5.0/lazuli-client.exe".to_string(),
+                    browser_download_url: "https://github.com/Sble0915/lazuli-client/releases/download/v0.5.0/lazuli-client.exe".to_string(),
                     size: None,
                 },
             ],

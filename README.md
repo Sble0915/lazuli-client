@@ -6,11 +6,11 @@
 Tauri v2 기반 크로스플랫폼 올인원 원격 접속 클라이언트
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-cba6f7.svg?style=flat-square)](./LICENSE)
-[![Release](https://img.shields.io/github/v/release/Sble0915/lazuli-client-releases?style=flat-square&label=Release&color=89b4fa)](https://github.com/Sble0915/lazuli-client-releases/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Sble0915/lazuli-client?style=flat-square&label=Release&color=89b4fa)](https://github.com/Sble0915/lazuli-client/releases/latest)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Android-a6e3a1.svg?style=flat-square)](#다운로드-및-설치)
 [![Tech](https://img.shields.io/badge/Built%20with-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React-f9e2af.svg?style=flat-square)](#아키텍처)
 
-[최신 버전 다운로드](https://github.com/Sble0915/lazuli-client-releases/releases/latest) · [주요 기능](#주요-기능) · [아키텍처](#아키텍처) · [로컬 개발 및 빌드](#로컬-개발-및-빌드) · [라이선스](#라이선스)
+[최신 버전 다운로드](https://github.com/Sble0915/lazuli-client/releases/latest) · [변경 이력](./CHANGELOG.md) · [주요 기능](#주요-기능) · [아키텍처](#아키텍처) · [로컬 개발 및 빌드](#로컬-개발-및-빌드) · [라이선스](#라이선스)
 
 </div>
 
@@ -57,19 +57,19 @@ Windows, macOS(Apple Silicon), Android에서 별도의 외부 터미널·SFTP·R
 
 ## 다운로드 및 설치
 
-사전 빌드된 실행 파일은 공식 배포 저장소에서 내려받을 수 있습니다.
+사전 빌드된 실행 파일은 GitHub Releases에서 바로 내려받을 수 있습니다.
 
-> **[Lazuli Client Releases (최신 버전 다운로드)](https://github.com/Sble0915/lazuli-client-releases/releases/latest)**
+> **[Lazuli Client Releases (최신 버전 다운로드)](https://github.com/Sble0915/lazuli-client/releases/latest)**
 
 | 플랫폼 | 배포 파일 | 비고 |
 | --- | --- | --- |
 | **Windows (x64 설치형)** | `Lazuli.Client_<버전>_x64-setup.exe` | 권장, 런처 자동 업데이트 지원 |
 | **Windows (x64 MSI)** | `Lazuli.Client_<버전>_x64_en-US.msi` | MSI 패키지 |
 | **Windows (x64 포터블)** | `lazuli-client.exe` | 무설치 단일 실행 파일, 자동 교체 지원 |
-| **macOS (Apple Silicon)** | `Lazuli.Client_<버전>_aarch64.dmg` | M1~M4 지원 (최초 1회 `xattr -cr` 필요) |
+| **macOS (Apple Silicon)** | `Lazuli.Client_<버전>_aarch64.dmg` | M1~M4 지원 (아래 Gatekeeper 안내 참고) |
 | **Android (arm64-v8a)** | `lazuli-client-android-arm64.apk` | 스마트폰 · 태블릿 지원 |
 
-자세한 플랫폼별 설치 안내(macOS Gatekeeper 해제 방법 등)는 [배포 저장소 안내 페이지](https://github.com/Sble0915/lazuli-client-releases#readme)를 참고하세요.
+> **macOS 최초 설치 안내**: Apple Developer 공증(Notarization)이 없는 오픈소스 빌드이므로 최초 1회 실행 시 `"손상되어 열 수 없음"` 경고가 뜰 수 있습니다. `Lazuli Client.app`을 `/Applications`로 복사한 뒤 터미널에서 `xattr -cr "/Applications/Lazuli Client.app"`을 한 번 실행해 주세요. *(이후 앱 내 자동 업데이트에서는 자동으로 처리됩니다.)*
 
 ---
 

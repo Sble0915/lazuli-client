@@ -17,9 +17,14 @@ on:
         default: false
         type: boolean
       release_notes:
-        description: "Optional release notes"
+        description: "Optional release notes (overrides CHANGELOG.md section)"
         required: false
         type: string
+      mirror_legacy_releases:
+        description: "Also mirror release to legacy Sble0915/lazuli-client-releases for user migration"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -49,15 +54,13 @@ jobs:
       tag_name: ${{ steps.meta.outputs.tag_name }}
       target_repo: ${{ steps.meta.outputs.target_repo }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
-      used_fallback: ${{ steps.meta.outputs.used_fallback }}
     steps:
       - uses: actions/checkout@v4
       - name: Compute metadata and create/update GitHub Release
         id: meta
         shell: bash
         env:
-          RELEASE_REPO_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
-          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_NOTES: ${{ inputs.release_notes }}
@@ -73,13 +76,7 @@ jobs:
             TAG="v${VERSION}"
           fi
 
-          if [ -n "$RELEASE_REPO_TOKEN" ]; then
-            TARGET_REPO="Sble0915/lazuli-client-releases"
-            USED_FALLBACK="false"
-          else
-            TARGET_REPO="$GITHUB_REPOSITORY"
-            USED_FALLBACK="true"
-          fi
+          TARGET_REPO="$GITHUB_REPOSITORY"
 
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PRERELEASE" = "true" ]; then
             IS_PRERELEASE="true"
@@ -87,22 +84,56 @@ jobs:
             IS_PRERELEASE="false"
           fi
 
-          if [ -n "$INPUT_NOTES" ]; then
-            NOTES="$INPUT_NOTES"
-          else
-            NOTES="Lazuli Client ${TAG} 공식 릴리즈 (Windows · macOS Apple Silicon · Android)"
-          fi
+          export VERSION TAG INPUT_NOTES
+          python3 - <<'PY' > release-notes.md
+          import os, re
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          override = os.environ.get("INPUT_NOTES", "").strip()
+          if override:
+              print(override)
+              raise SystemExit(0)
+
+          extracted = ""
+          if os.path.isfile("CHANGELOG.md"):
+              with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+                  content = f.read()
+              targets = {tag.lstrip("v"), tag, f"v{version}", version}
+              lines = content.splitlines()
+              capturing = False
+              buf = []
+              for line in lines:
+                  m = re.match(r"^##\s+(.+?)\s*$", line)
+                  if m:
+                      if capturing:
+                          break
+                      heading = m.group(1).strip().split()[0]
+                      if heading in targets or heading.lstrip("v") in targets:
+                          capturing = True
+                          continue
+                  elif capturing:
+                      buf.append(line)
+              extracted = "\n".join(buf).strip()
+
+          if extracted:
+              print(extracted)
+          else:
+              print(f"Lazuli Client {tag} 공식 릴리즈 (Windows · macOS Apple Silicon · Android)")
+          PY
+
+          cat release-notes.md
 
           if gh release view "$TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
             if [ "$IS_PRERELEASE" = "true" ]; then
               gh release edit "$TAG" --repo "$TARGET_REPO" \
                 --title "Lazuli Client ${TAG}" \
-                --notes "$NOTES" \
+                --notes-file release-notes.md \
                 --prerelease=true
             else
               gh release edit "$TAG" --repo "$TARGET_REPO" \
                 --title "Lazuli Client ${TAG}" \
-                --notes "$NOTES" \
+                --notes-file release-notes.md \
                 --prerelease=false \
                 --latest
             fi
@@ -110,12 +141,12 @@ jobs:
             if [ "$IS_PRERELEASE" = "true" ]; then
               gh release create "$TAG" --target main --repo "$TARGET_REPO" \
                 --title "Lazuli Client ${TAG}" \
-                --notes "$NOTES" \
+                --notes-file release-notes.md \
                 --prerelease
             else
               gh release create "$TAG" --target main --repo "$TARGET_REPO" \
                 --title "Lazuli Client ${TAG}" \
-                --notes "$NOTES" \
+                --notes-file release-notes.md \
                 --latest
             fi
           fi
@@ -124,7 +155,6 @@ jobs:
           echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
           echo "target_repo=$TARGET_REPO" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "used_fallback=$USED_FALLBACK" >> "$GITHUB_OUTPUT"
 
   build-android:
     needs: prepare-release
@@ -177,7 +207,7 @@ jobs:
       - name: Upload Android APK to GitHub Release
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
           TARGET_REPO: ${{ needs.prepare-release.outputs.target_repo }}
         run: |
@@ -219,7 +249,7 @@ jobs:
         if: matrix.platform == 'windows-latest'
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
           TARGET_REPO: ${{ needs.prepare-release.outputs.target_repo }}
         run: |
@@ -237,7 +267,7 @@ jobs:
         if: matrix.platform == 'macos-latest'
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
           TARGET_REPO: ${{ needs.prepare-release.outputs.target_repo }}
         run: |
@@ -257,10 +287,11 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - name: Download release binaries & publish latest.json
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare-release.outputs.version }}
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
           TARGET_REPO: ${{ needs.prepare-release.outputs.target_repo }}
@@ -272,20 +303,40 @@ jobs:
             --dir release-assets --clobber \
             --pattern '*.exe' --pattern '*.msi' --pattern '*.dmg' --pattern '*.apk'
 
-          if [ -n "$INPUT_NOTES" ]; then
-            NOTES="$INPUT_NOTES"
-          else
-            NOTES="Lazuli Client ${TAG} 공식 릴리즈 (Windows · macOS Apple Silicon · Android)"
-          fi
-
-          export VERSION TAG TARGET_REPO NOTES
+          export VERSION TAG TARGET_REPO INPUT_NOTES
           python3 - <<'PY'
-          import datetime, glob, hashlib, json, os
+          import datetime, glob, hashlib, json, os, re
 
           version = os.environ["VERSION"]
           tag = os.environ["TAG"]
           repo = os.environ["TARGET_REPO"]
-          notes = os.environ["NOTES"]
+          override = os.environ.get("INPUT_NOTES", "").strip()
+
+          notes = override
+          if not notes and os.path.isfile("CHANGELOG.md"):
+              with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+                  content = f.read()
+              targets = {tag.lstrip("v"), tag, f"v{version}", version}
+              capturing = False
+              buf = []
+              for line in content.splitlines():
+                  m = re.match(r"^##\s+(.+?)\s*$", line)
+                  if m:
+                      if capturing:
+                          break
+                      heading = m.group(1).strip().split()[0]
+                      if heading in targets or heading.lstrip("v") in targets:
+                          capturing = True
+                          continue
+                  elif capturing:
+                      buf.append(line)
+              notes = "\n".join(buf).strip()
+
+          if not notes:
+              notes = f"Lazuli Client {tag} 공식 릴리즈 (Windows · macOS Apple Silicon · Android)"
+
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes + "\n")
 
           files = sorted(os.path.basename(p) for p in glob.glob("release-assets/*") if os.path.isfile(p))
 
@@ -296,7 +347,7 @@ jobs:
                           return name
               return None
 
-          def make_entry(name):
+          def make_entry(name, target_repo):
               if not name:
                   return None
               path = os.path.join("release-assets", name)
@@ -306,46 +357,92 @@ jobs:
                       h.update(chunk)
               return {
                   "name": name,
-                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "url": f"https://github.com/{target_repo}/releases/download/{tag}/{name}",
                   "sha256": h.hexdigest(),
                   "size": os.path.getsize(path),
               }
 
-          platforms = {}
-          win = pick([lambda n: n.endswith("-setup.exe"), lambda n: n.endswith(".msi"), lambda n: n == "lazuli-client.exe"])
-          win_portable = pick([lambda n: n == "lazuli-client.exe", lambda n: n.endswith(".exe") and not n.endswith("-setup.exe")])
-          mac = pick([lambda n: "aarch64" in n and n.endswith(".dmg"), lambda n: n.endswith(".dmg")])
-          android = pick([lambda n: n.endswith(".apk")])
+          def build_manifest(target_repo):
+              platforms = {}
+              win = pick([lambda n: n.endswith("-setup.exe"), lambda n: n.endswith(".msi"), lambda n: n == "lazuli-client.exe"])
+              win_portable = pick([lambda n: n == "lazuli-client.exe", lambda n: n.endswith(".exe") and not n.endswith("-setup.exe")])
+              mac = pick([lambda n: "aarch64" in n and n.endswith(".dmg"), lambda n: n.endswith(".dmg")])
+              android = pick([lambda n: n.endswith(".apk")])
 
-          if win:
-              platforms["windows-x86_64"] = make_entry(win)
-          if win_portable:
-              platforms["windows-x86_64-portable"] = make_entry(win_portable)
-          if mac:
-              platforms["macos-aarch64"] = make_entry(mac)
-          if android:
-              platforms["android-arm64"] = make_entry(android)
+              if win:
+                  platforms["windows-x86_64"] = make_entry(win, target_repo)
+              if win_portable:
+                  platforms["windows-x86_64-portable"] = make_entry(win_portable, target_repo)
+              if mac:
+                  platforms["macos-aarch64"] = make_entry(mac, target_repo)
+              if android:
+                  platforms["android-arm64"] = make_entry(android, target_repo)
 
-          manifest = {
-              "version": version,
-              "tag_name": tag,
-              "release_name": f"Lazuli Client {tag}",
-              "notes": notes,
-              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              "platforms": platforms,
-          }
+              return {
+                  "version": version,
+                  "tag_name": tag,
+                  "release_name": f"Lazuli Client {tag}",
+                  "notes": notes,
+                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "release_url": f"https://github.com/{target_repo}/releases/tag/{tag}",
+                  "platforms": platforms,
+              }
 
           with open("release-assets/latest.json", "w", encoding="utf-8") as f:
-              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              json.dump(build_manifest(repo), f, ensure_ascii=False, indent=2)
+              f.write("\n")
+
+          with open("legacy-latest.json", "w", encoding="utf-8") as f:
+              json.dump(build_manifest("Sble0915/lazuli-client-releases"), f, ensure_ascii=False, indent=2)
               f.write("\n")
           PY
 
           cat release-assets/latest.json
           gh release upload "$TAG" release-assets/latest.json --repo "$TARGET_REPO" --clobber
-      - name: Warn if RELEASE_REPO_TOKEN fallback was used
-        if: needs.prepare-release.outputs.used_fallback == 'true'
+      - name: Mirror release to legacy Sble0915/lazuli-client-releases (optional transition)
+        if: inputs.mirror_legacy_releases == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
         run: |
-          echo "### RELEASE_REPO_TOKEN secret이 설정되지 않았습니다" >> "$GITHUB_STEP_SUMMARY"
-          echo "현재 릴리즈는 \`${{ github.repository }}\`에 임시로 업로드되었습니다." >> "$GITHUB_STEP_SUMMARY"
-          echo "공개 배포 저장소(\`Sble0915/lazuli-client-releases\`)로 자동 업로드하려면 저장소 Settings → Secrets and variables → Actions에 \`RELEASE_REPO_TOKEN\`을 등록해 주세요." >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "RELEASE_REPO_TOKEN is not set; skipping legacy mirror."
+            exit 0
+          fi
+
+          LEGACY_REPO="Sble0915/lazuli-client-releases"
+          if gh release view "$TAG" --repo "$LEGACY_REPO" >/dev/null 2>&1; then
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --repo "$LEGACY_REPO" \
+                --title "Lazuli Client ${TAG}" \
+                --notes-file release-notes.md \
+                --prerelease=true
+            else
+              gh release edit "$TAG" --repo "$LEGACY_REPO" \
+                --title "Lazuli Client ${TAG}" \
+                --notes-file release-notes.md \
+                --prerelease=false \
+                --latest
+            fi
+          else
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release create "$TAG" --target main --repo "$LEGACY_REPO" \
+                --title "Lazuli Client ${TAG}" \
+                --notes-file release-notes.md \
+                --prerelease
+            else
+              gh release create "$TAG" --target main --repo "$LEGACY_REPO" \
+                --title "Lazuli Client ${TAG}" \
+                --notes-file release-notes.md \
+                --latest
+            fi
+          fi
+
+          mkdir -p legacy-upload
+          cp release-assets/*.exe release-assets/*.msi release-assets/*.dmg release-assets/*.apk legacy-upload/ 2>/dev/null || true
+          cp legacy-latest.json legacy-upload/latest.json
+          ls -lh legacy-upload/
+          gh release upload "$TAG" legacy-upload/* --repo "$LEGACY_REPO" --clobber
