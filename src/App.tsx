@@ -1116,6 +1116,13 @@ export function App() {
                       <SftpBrowser
                         sessionId={tab.sessionId}
                         visible={isActive && showSftp}
+                        showHidden={appSettings.sftp_show_hidden}
+                        onToggleShowHidden={() =>
+                          handleUpdateSettings({
+                            ...appSettings,
+                            sftp_show_hidden: !appSettings.sftp_show_hidden,
+                          })
+                        }
                       />
                     </div>
                   )}

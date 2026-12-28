@@ -33,6 +33,8 @@ import type {
 interface SftpBrowserProps {
   sessionId: string;
   visible: boolean;
+  showHidden: boolean;
+  onToggleShowHidden: () => void;
 }
 
 interface TransferItem extends SftpTransferProgress {
@@ -93,7 +95,12 @@ async function runWithConcurrency<T>(
   await Promise.all(runners);
 }
 
-export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId, visible }) => {
+export const SftpBrowser: React.FC<SftpBrowserProps> = ({
+  sessionId,
+  visible,
+  showHidden,
+  onToggleShowHidden,
+}) => {
   const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
   const [cwd, setCwd] = useState(".");
   const [pathInput, setPathInput] = useState(".");
@@ -106,7 +113,6 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId, visible }) 
   const [entries, setEntries] = useState<SftpEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [showHidden, setShowHidden] = useState(false);
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
   const [transfersExpanded, setTransfersExpanded] = useState(true);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
@@ -744,7 +750,8 @@ export const SftpBrowser: React.FC<SftpBrowserProps> = ({ sessionId, visible }) 
           </button>
         </form>
         <button
-          onClick={() => setShowHidden((v) => !v)}
+          type="button"
+          onClick={onToggleShowHidden}
           title={showHidden ? "숨김 파일 숨기기" : "숨김 파일 표시"}
           className="cursor-pointer rounded-lg border border-white/10 bg-[#1e1e2e] p-1.5 hover:border-[#cba6f7]/50"
         >

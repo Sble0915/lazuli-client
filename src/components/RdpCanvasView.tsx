@@ -58,7 +58,6 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
   const [zoom, setZoom] = useState<number>(1);
   const [rightClickMode, setRightClickMode] = useState<boolean>(false);
   const [showKeyStrip, setShowKeyStrip] = useState<boolean>(isMobile);
-  const suppressAutoResizeUntilRef = useRef<number>(0);
   const [ctrlHeld, setCtrlHeld] = useState<boolean>(false);
   const [altHeld, setAltHeld] = useState<boolean>(false);
   const composingRef = useRef<boolean>(false);
@@ -209,16 +208,8 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
     let debounceTimer: number | null = null;
     const observer = new ResizeObserver(() => {
       if (!visible || el.clientWidth < 200 || el.clientHeight < 200) return;
-      if (Date.now() < suppressAutoResizeUntilRef.current) {
-        if (debounceTimer !== null) {
-          window.clearTimeout(debounceTimer);
-          debounceTimer = null;
-        }
-        return;
-      }
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       debounceTimer = window.setTimeout(() => {
-        if (Date.now() < suppressAutoResizeUntilRef.current) return;
         const next = measureTargetResolution();
         const cur = desktopSizeRef.current;
         if (Math.abs(next.width - cur.width) < 16 && Math.abs(next.height - cur.height) < 16) {
@@ -249,26 +240,18 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
     if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-    const scale = Math.min(
-      rect.width / desktopSize.width,
-      rect.height / desktopSize.height
-    );
-    const drawnWidth = desktopSize.width * scale;
-    const drawnHeight = desktopSize.height * scale;
-    const offsetX = rect.left + (rect.width - drawnWidth) / 2;
-    const offsetY = rect.top + (rect.height - drawnHeight) / 2;
     const x = Math.max(
       0,
       Math.min(
         desktopSize.width - 1,
-        Math.round(((clientX - offsetX) / drawnWidth) * desktopSize.width)
+        Math.round(((clientX - rect.left) / rect.width) * desktopSize.width)
       )
     );
     const y = Math.max(
       0,
       Math.min(
         desktopSize.height - 1,
-        Math.round(((clientY - offsetY) / drawnHeight) * desktopSize.height)
+        Math.round(((clientY - rect.top) / rect.height) * desktopSize.height)
       )
     );
     return { x, y };
@@ -494,10 +477,7 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => {
-              suppressAutoResizeUntilRef.current = Date.now() + 1000;
-              setShowKeyStrip((v) => !v);
-            }}
+            onClick={() => setShowKeyStrip((v) => !v)}
             className={`shrink-0 rounded-lg border px-2 py-1 text-[11px] ${
               showKeyStrip
                 ? "border-[#89b4fa]/50 bg-[#89b4fa]/15 text-[#89b4fa]"
@@ -730,45 +710,44 @@ export const RdpCanvasView: React.FC<RdpCanvasViewProps> = ({
           </div>
         )}
 
+        {/* RDP Virtual Special Key Strip (Floating overlay so toggling never resizes/disconnects RDP) */}
+        {showKeyStrip && (
+          <div className="absolute inset-x-0 bottom-0 z-20 flex items-center gap-1 overflow-x-auto border-t border-white/10 bg-[#11111b]/95 px-2 py-1.5 backdrop-blur-md">
+            {[
+              { label: "한/영", onClick: () => tapScancode(0x72) },
+              { label: "Esc", onClick: () => tapScancode(0x01) },
+              { label: "Tab", onClick: () => tapScancode(0x0f) },
+              { label: "Ctrl", onClick: () => toggleModifier("ctrl"), active: ctrlHeld },
+              { label: "Alt", onClick: () => toggleModifier("alt"), active: altHeld },
+              { label: "Super", onClick: () => tapScancode(0x5b, true) },
+              { label: "↑", onClick: () => tapScancode(0x48, true) },
+              { label: "↓", onClick: () => tapScancode(0x50, true) },
+              { label: "←", onClick: () => tapScancode(0x4b, true) },
+              { label: "→", onClick: () => tapScancode(0x4d, true) },
+              { label: "Ctrl+C", onClick: () => sendCombo(0x1d, 0x2e) },
+              { label: "Ctrl+V", onClick: () => sendCombo(0x1d, 0x2f) },
+              { label: "Alt+F4", onClick: () => sendCombo(0x38, 0x3e) },
+            ].map((btn) => (
+              <button
+                key={btn.label}
+                type="button"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  btn.onClick();
+                }}
+                className={`shrink-0 rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium active:scale-95 ${
+                  btn.active
+                    ? "border-[#cba6f7] bg-[#cba6f7]/25 text-[#cba6f7]"
+                    : "border-white/10 bg-[#1e1e2e] text-[#cdd6f4]"
+                }`}
+              >
+                {btn.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
-
-      {/* RDP Virtual Special Key Strip (Docked below viewport so it never covers the RDP taskbar/dock; toggling suppresses auto-resize) */}
-      {showKeyStrip && (
-        <div className="z-20 flex shrink-0 items-center gap-1 overflow-x-auto border-t border-white/10 bg-[#11111b]/95 px-2 py-1.5 backdrop-blur-md">
-          {[
-            { label: "한/영", onClick: () => tapScancode(0x72) },
-            { label: "Esc", onClick: () => tapScancode(0x01) },
-            { label: "Tab", onClick: () => tapScancode(0x0f) },
-            { label: "Ctrl", onClick: () => toggleModifier("ctrl"), active: ctrlHeld },
-            { label: "Alt", onClick: () => toggleModifier("alt"), active: altHeld },
-            { label: "Super", onClick: () => tapScancode(0x5b, true) },
-            { label: "↑", onClick: () => tapScancode(0x48, true) },
-            { label: "↓", onClick: () => tapScancode(0x50, true) },
-            { label: "←", onClick: () => tapScancode(0x4b, true) },
-            { label: "→", onClick: () => tapScancode(0x4d, true) },
-            { label: "Ctrl+C", onClick: () => sendCombo(0x1d, 0x2e) },
-            { label: "Ctrl+V", onClick: () => sendCombo(0x1d, 0x2f) },
-            { label: "Alt+F4", onClick: () => sendCombo(0x38, 0x3e) },
-          ].map((btn) => (
-            <button
-              key={btn.label}
-              type="button"
-              onPointerDown={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                btn.onClick();
-              }}
-              className={`shrink-0 rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium active:scale-95 ${
-                btn.active
-                  ? "border-[#cba6f7] bg-[#cba6f7]/25 text-[#cba6f7]"
-                  : "border-white/10 bg-[#1e1e2e] text-[#cdd6f4]"
-              }`}
-            >
-              {btn.label}
-            </button>
-          ))}
-        </div>
-      )}
     </div>
   );
 };

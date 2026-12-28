@@ -75,6 +75,8 @@ pub struct AppSettings {
     pub cli_ctrl_v_paste: bool,
     #[serde(default)]
     pub cli_smart_ctrl_c: bool,
+    #[serde(default)]
+    pub sftp_show_hidden: bool,
 }
 
 pub struct AppState {

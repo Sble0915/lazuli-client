@@ -129,9 +129,11 @@ export interface UpdateDownloadProgress {
 export interface AppSettings {
   cli_ctrl_v_paste: boolean;
   cli_smart_ctrl_c: boolean;
+  sftp_show_hidden: boolean;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   cli_ctrl_v_paste: false,
   cli_smart_ctrl_c: false,
+  sftp_show_hidden: false,
 };
