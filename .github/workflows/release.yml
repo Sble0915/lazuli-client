@@ -20,11 +20,6 @@ on:
         description: "Optional release notes (overrides CHANGELOG.md section)"
         required: false
         type: string
-      mirror_legacy_releases:
-        description: "Also mirror release to legacy Sble0915/lazuli-client-releases for user migration"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: write
@@ -391,58 +386,7 @@ jobs:
           with open("release-assets/latest.json", "w", encoding="utf-8") as f:
               json.dump(build_manifest(repo), f, ensure_ascii=False, indent=2)
               f.write("\n")
-
-          with open("legacy-latest.json", "w", encoding="utf-8") as f:
-              json.dump(build_manifest("Sble0915/lazuli-client-releases"), f, ensure_ascii=False, indent=2)
-              f.write("\n")
           PY
 
           cat release-assets/latest.json
           gh release upload "$TAG" release-assets/latest.json --repo "$TARGET_REPO" --clobber
-      - name: Mirror release to legacy Sble0915/lazuli-client-releases (optional transition)
-        if: inputs.mirror_legacy_releases == true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
-          TAG: ${{ needs.prepare-release.outputs.tag_name }}
-          IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
-        run: |
-          set -euo pipefail
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "RELEASE_REPO_TOKEN is not set; skipping legacy mirror."
-            exit 0
-          fi
-
-          LEGACY_REPO="Sble0915/lazuli-client-releases"
-          if gh release view "$TAG" --repo "$LEGACY_REPO" >/dev/null 2>&1; then
-            if [ "$IS_PRERELEASE" = "true" ]; then
-              gh release edit "$TAG" --repo "$LEGACY_REPO" \
-                --title "Lazuli Client ${TAG}" \
-                --notes-file release-notes.md \
-                --prerelease=true
-            else
-              gh release edit "$TAG" --repo "$LEGACY_REPO" \
-                --title "Lazuli Client ${TAG}" \
-                --notes-file release-notes.md \
-                --prerelease=false \
-                --latest
-            fi
-          else
-            if [ "$IS_PRERELEASE" = "true" ]; then
-              gh release create "$TAG" --target main --repo "$LEGACY_REPO" \
-                --title "Lazuli Client ${TAG}" \
-                --notes-file release-notes.md \
-                --prerelease
-            else
-              gh release create "$TAG" --target main --repo "$LEGACY_REPO" \
-                --title "Lazuli Client ${TAG}" \
-                --notes-file release-notes.md \
-                --latest
-            fi
-          fi
-
-          mkdir -p legacy-upload
-          cp release-assets/*.exe release-assets/*.msi release-assets/*.dmg release-assets/*.apk legacy-upload/ 2>/dev/null || true
-          cp legacy-latest.json legacy-upload/latest.json
-          ls -lh legacy-upload/
-          gh release upload "$TAG" legacy-upload/* --repo "$LEGACY_REPO" --clobber
